@@ -11,9 +11,11 @@ import { chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
 const HOME = process.env.NEXOS_HOME ?? join(homedir(), '.nexos')
 const CONFIG = join(HOME, 'config.json')
 const PID = join(HOME, 'ligado.pid')
+const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
+const VERSION = '0.3.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -60,9 +62,11 @@ async function connect(url, code, flags) {
   const { token, id } = await res.json()
   const config = read()
   config.connections.push({ url: base, id, token, name, ...(configDir ? { configDir } : {}) })
+  if (flags.github) config.github = true
   write(config)
   stop()
   start()
+  if (flags.github) say('Este computador pode baixar os repositórios do GitHub escolhidos no nexos. Para tirar: nexos.mjs github desligar')
   say(`Conectado: ${name} está ligado a ${base}. Veja o ponto verde na tela do nexos.`)
 }
 
@@ -247,7 +251,7 @@ function keep(conn) {
     const jobs = new Map()
     const socket = new WebSocket(`${conn.url.replace(/^http/, 'ws')}/ws/machine`, { headers: { authorization: `Bearer ${conn.token}` } })
     const send = (ev) => socket.readyState === 1 && socket.send(JSON.stringify(ev))
-    const hello = async () => send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, problem: await claudeProblem(BIN, conn.configDir) })
+    const hello = async () => send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, version: VERSION, problem: await claudeProblem(BIN, conn.configDir) })
     let timer
     socket.onopen = () => {
       tries = 0
@@ -315,6 +319,7 @@ function serve() {
   const { connections } = read()
   if (!connections.length) return say('Nenhuma conexão para ligar.')
   writeFileSync(PID, String(process.pid))
+  writeFileSync(RUNNING_VERSION, VERSION)
   setInterval(() => {
     // O arquivo sumiu ou é de outro processo: pediram para parar.
     if (!existsSync(PID) || Number(readFileSync(PID, 'utf8')) !== process.pid) process.exit(0)
@@ -327,7 +332,7 @@ const [command, ...rest] = process.argv.slice(2)
 const flags = {}
 const args = []
 for (let i = 0; i < rest.length; i++) {
-  if (rest[i].startsWith('--')) flags[rest[i].slice(2)] = rest[++i]
+  if (rest[i].startsWith('--')) flags[rest[i].slice(2)] = rest[i + 1] && !rest[i + 1].startsWith('--') ? rest[++i] : true
   else args.push(rest[i])
 }
 const commands = {
@@ -355,6 +360,9 @@ const commands = {
   sessao: () => {
     if (!read().connections.length) return
     if (existsSync(COPY)) copyBin()
+    // O plugin foi atualizado e o conector ainda é o antigo: troca.
+    const old = !existsSync(RUNNING_VERSION) || readFileSync(RUNNING_VERSION, 'utf8') !== VERSION
+    if (old && running()) stop()
     start()
   },
 }
