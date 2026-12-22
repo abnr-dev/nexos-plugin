@@ -1,0 +1,8 @@
+{
+  "name": "nexos",
+  "owner": { "name": "abnr-dev", "url": "https://github.com/abnr-dev" },
+  "description": "Plugin do nexos para o Claude Code.",
+  "plugins": [
+    { "name": "nexos", "source": "./nexos", "description": "Liga o Claude Code deste computador aos agentes do nexos, o chat do time.", "category": "productivity" }
+  ]
+}

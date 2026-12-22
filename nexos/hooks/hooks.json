@@ -1,0 +1,8 @@
+{
+  "description": "Ao abrir o Claude Code, liga o conector do nexos em segundo plano se este computador já foi conectado. Sem conexão, não faz nada.",
+  "hooks": {
+    "SessionStart": [
+      { "matcher": "startup", "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/bin/nexos.mjs", "sessao"], "timeout": 10, "async": true }] }
+    ]
+  }
+}

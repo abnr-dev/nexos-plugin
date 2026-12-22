@@ -1,0 +1,88 @@
+// Roda o Claude Code desta máquina. O mesmo arquivo serve ao conector (plugin) e ao servidor do nexos.
+import { execFile, spawn } from 'node:child_process'
+import { tmpdir } from 'node:os'
+
+export class ClaudeError extends Error {
+  constructor(code, detail = '') {
+    super(detail || code)
+    this.code = code
+  }
+}
+
+const base = (model) => ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--strict-mcp-config', '--no-session-persistence', ...(model ? ['--model', model] : [])]
+
+// Conversa: sem ferramentas, sem MCP, sem as personalizações da máquina e fora de qualquer projeto. Quem escreve num
+// canal não alcança arquivo nem comando do computador onde o Claude roda.
+export const chatArgs = (system, model) => [...base(model), '--safe-mode', '--tools', '', '--system-prompt', system]
+
+// Trabalho com código, na cópia do repositório: lê, edita e roda os testes do projeto. Sem rede, sem push e sem os
+// comandos fora da lista; o que não está liberado é recusado, porque não há ninguém para aprovar.
+export const workArgs = (model) => [
+  ...base(model), '--permission-mode', 'acceptEdits', '--setting-sources', 'project',
+  '--tools', 'Read,Edit,Write,Glob,Grep,Bash,TodoWrite', '--allowedTools', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'TodoWrite',
+  'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(ls:*)', 'Bash(npm test:*)', 'Bash(npm run test:*)', 'Bash(npm run typecheck:*)', 'Bash(npm run lint:*)', 'Bash(npm run build:*)',
+]
+
+// O ambiente sem os segredos do nexos e sem as marcas de outra sessão do Claude Code que tenha aberto este processo.
+export function claudeEnv(env, configDir) {
+  const keep = /^CLAUDE_(CONFIG_DIR|CODE_(OAUTH_TOKEN|USE_|GIT_BASH_PATH))/
+  const clean = Object.fromEntries(Object.entries(env).filter(([k]) => !/^(NEXOS_|GEMINI_|OPENAI_)/.test(k) && (!k.startsWith('CLAUDE') || keep.test(k))))
+  return configDir ? { ...clean, CLAUDE_CONFIG_DIR: configDir } : clean
+}
+
+const failure = (text) => new ClaudeError(/log ?in|authenticat|oauth|401/i.test(text) ? 'engine_login' : /limit|429|credit/i.test(text) ? 'engine_limit' : 'engine_failed', text.slice(0, 400))
+
+// NEXOS_CLAUDE_BIN pode apontar para o arquivo .js do Claude Code instalado pelo npm (no Windows o .cmd não abre direto).
+const command = (bin, args) => (/\.[cm]?js$/.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args])
+
+// null quando está instalado e logado; senão o código do motivo.
+export function claudeProblem(bin, configDir) {
+  return new Promise((done) =>
+    execFile(...command(bin, ['auth', 'status']), { env: claudeEnv(process.env, configDir), timeout: 15_000, windowsHide: true }, (err, stdout) => {
+      if (err && err.code === 'ENOENT') return done('claude_missing')
+      done(/"loggedIn":\s*false/.test(stdout) ? 'engine_login' : null)
+    }))
+}
+
+// onText: o texto aos pedaços. onTool: cada ferramenta usada (só existe no trabalho com código).
+export function runClaude({ bin, args, prompt, cwd = tmpdir(), configDir, signal, onText, onTool }) {
+  return new Promise((ok, fail) => {
+    const child = spawn(...command(bin, args), { cwd, env: claudeEnv(process.env, configDir), windowsHide: true, signal })
+    let rest = ''
+    let stderr = ''
+    let wrote = false
+    let result = null
+    const line = (raw) => {
+      if (!raw.startsWith('{')) return
+      let ev
+      try {
+        ev = JSON.parse(raw)
+      } catch {
+        return
+      }
+      if (ev.type === 'stream_event' && ev.event?.delta?.type === 'text_delta') {
+        wrote = true
+        onText?.(ev.event.delta.text)
+      } else if (ev.type === 'assistant') {
+        for (const part of ev.message?.content ?? []) if (part.type === 'tool_use') onTool?.(part.name, part.input ?? {})
+      } else if (ev.type === 'result') result = ev
+    }
+    child.stdout.setEncoding('utf8').on('data', (chunk) => {
+      const lines = (rest + chunk).split('\n')
+      rest = lines.pop()
+      lines.forEach(line)
+    })
+    child.stderr.setEncoding('utf8').on('data', (chunk) => {
+      if (stderr.length < 4000) stderr += chunk
+    })
+    child.on('error', (err) => fail(err.code === 'ENOENT' ? new ClaudeError('claude_missing') : err))
+    child.on('close', (code) => {
+      line(rest)
+      if (code !== 0 || !result || result.is_error) return fail(failure(result?.result || stderr || `saiu com código ${code}`))
+      if (!wrote && result.result) onText?.(result.result)
+      ok({ text: result.result ?? '', costUsd: result.total_cost_usd ?? 0 })
+    })
+    child.stdin.on('error', () => {})
+    child.stdin.end(prompt)
+  })
+}
