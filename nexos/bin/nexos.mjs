@@ -15,7 +15,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.3.0'
+const VERSION = '0.4.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -233,13 +233,23 @@ async function work(job, conn, signal, send) {
   const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
   if (job.repo) step(`Buscando ${job.repo.name} no GitHub`)
   const { tree, start } = await (job.repo ? githubCopy(job) : localCopy(job))
-  step(`Cópia pronta na branch ${job.branch}`)
+  step(job.readOnly ? 'Abrindo o código' : `Cópia pronta na branch ${job.branch}`)
+  const save = async () => {
+    await git(tree, 'add', '-A')
+    if (await git(tree, 'status', '--porcelain')) await git(tree, '-c', 'user.name=nexos', '-c', 'user.email=nexos@localhost', 'commit', '-q', '-m', job.title)
+  }
+  // O que sobrou de um trabalho interrompido é guardado antes, para a limpeza do fim não levar junto.
+  if (job.readOnly) await save()
+  const before = await git(tree, 'rev-parse', 'HEAD')
   const { text } = await runClaude({
-    bin: BIN, args: workArgs(job.model), prompt: job.prompt, cwd: tree, configDir: conn.configDir, signal,
+    bin: BIN, args: workArgs(job.model, job.readOnly), prompt: job.prompt, cwd: tree, configDir: conn.configDir, signal,
     onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
+  }).finally(async () => {
+    if (!job.readOnly) return
+    await git(tree, 'reset', '-q', '--hard', before)
+    await git(tree, 'clean', '-fdq')
   })
-  await git(tree, 'add', '-A')
-  if (await git(tree, 'status', '--porcelain')) await git(tree, '-c', 'user.name=nexos', '-c', 'user.email=nexos@localhost', 'commit', '-q', '-m', job.title)
+  if (!job.readOnly) await save()
   const head = await git(tree, 'rev-parse', 'HEAD')
   const [files, diff] = await Promise.all([git(tree, 'diff', '--stat', start, 'HEAD'), git(tree, 'diff', start, 'HEAD')])
   return { summary: text.slice(0, 50_000), branch: job.branch, commit: head === start ? null : head, files: files.slice(0, 20_000), diff: diff.slice(0, 400_000) }

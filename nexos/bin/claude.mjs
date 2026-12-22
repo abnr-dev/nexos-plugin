@@ -17,9 +17,10 @@ export const chatArgs = (system, model) => [...base(model), '--safe-mode', '--to
 
 // Trabalho com código, na cópia do repositório: lê, edita e roda os testes do projeto. Sem rede, sem push e sem os
 // comandos fora da lista; o que não está liberado é recusado, porque não há ninguém para aprovar.
-export const workArgs = (model) => [
-  ...base(model), '--permission-mode', 'acceptEdits', '--setting-sources', 'project',
-  '--tools', 'Read,Edit,Write,Glob,Grep,Bash,TodoWrite', '--allowedTools', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'TodoWrite',
+// readOnly: análise e validação, sem as ferramentas de editar.
+export const workArgs = (model, readOnly) => [
+  ...base(model), '--permission-mode', readOnly ? 'default' : 'acceptEdits', '--setting-sources', 'project',
+  '--tools', `Read,${readOnly ? '' : 'Edit,Write,'}Glob,Grep,Bash,TodoWrite`, '--allowedTools', 'Read', ...(readOnly ? [] : ['Edit', 'Write']), 'Glob', 'Grep', 'TodoWrite',
   'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(ls:*)', 'Bash(npm test:*)', 'Bash(npm run test:*)', 'Bash(npm run typecheck:*)', 'Bash(npm run lint:*)', 'Bash(npm run build:*)',
 ]
 
