@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 // Conector do nexos: liga o Claude Code deste computador ao chat do time. Um arquivo só, sem dependências (Node 22+).
 import { execFile, execFileSync, spawn } from 'node:child_process'
-import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
+import { NoProof, prepare, prove } from './prova.mjs'
 
 const HOME = process.env.NEXOS_HOME ?? join(homedir(), '.nexos')
 const CONFIG = join(HOME, 'config.json')
@@ -15,7 +16,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.4.0'
+const VERSION = '0.5.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -79,7 +80,7 @@ function copyBin() {
   const from = dirname(fileURLToPath(import.meta.url))
   if (resolve(from) === resolve(COPY)) return
   mkdirSync(COPY, { recursive: true, mode: 0o700 })
-  for (const f of ['nexos.mjs', 'claude.mjs']) copyFileSync(join(from, f), join(COPY, f))
+  for (const f of ['nexos.mjs', 'claude.mjs', 'prova.mjs']) copyFileSync(join(from, f), join(COPY, f))
 }
 const unitText = () => `[Unit]\nDescription=Conector do nexos\nAfter=network-online.target\n\n[Service]\nExecStart="${process.execPath}" "${join(COPY, 'nexos.mjs')}" ligar\nEnvironment="PATH=${process.env.PATH}"\nEnvironment="NEXOS_HOME=${HOME}"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n`
 
@@ -228,6 +229,33 @@ function checkBranch(job) {
   if (!/^nexos\/card-[a-z0-9-]{1,80}$/.test(job.branch)) throw new Error('branch inválida')
 }
 
+// Os prints ficam fora da cópia do repositório, para nunca entrarem num commit.
+const proofDir = (job) => join(HOME, 'provas', basename(job.repo ? treeOf(job) : `${job.project}-${basename(job.branch)}`))
+
+async function proof(job, conn, signal, send) {
+  checkBranch(job)
+  const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
+  const { tree } = await (job.repo ? githubCopy(job) : localCopy(job))
+  const out = proofDir(job)
+  rmSync(out, { recursive: true, force: true })
+  try {
+    const { files, notes } = await prove({ tree, script: job.script, pages: job.pages, out, signal, step })
+    for (const f of files) {
+      const q = new URLSearchParams({ kind: f.kind, label: f.label, w: f.width, h: f.height })
+      const res = await fetch(`${conn.url}/api/machine/proof/${job.ticket}?${q}`, { method: 'POST', headers: { authorization: `Bearer ${conn.token}`, 'content-type': 'application/octet-stream' }, body: readFileSync(f.path), signal })
+      if (!res.ok) notes.push(`${f.label}: o nexos não recebeu (${res.status})`)
+    }
+    return notes
+  } catch (err) {
+    if (err instanceof NoProof) return [err.message]
+    throw err
+  } finally {
+    // O que o projeto escreveu ao abrir não entra no commit do card.
+    await git(tree, 'reset', '-q', '--hard')
+    await git(tree, 'clean', '-fdq')
+  }
+}
+
 async function work(job, conn, signal, send) {
   checkBranch(job)
   const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
@@ -241,8 +269,11 @@ async function work(job, conn, signal, send) {
   // O que sobrou de um trabalho interrompido é guardado antes, para a limpeza do fim não levar junto.
   if (job.readOnly) await save()
   const before = await git(tree, 'rev-parse', 'HEAD')
+  if (job.prepare) await prepare(tree, signal, step)
+  const seen = job.look && existsSync(proofDir(job)) ? readdirSync(proofDir(job)).filter((f) => f.endsWith('.png')).map((f) => join(proofDir(job), f)) : []
   const { text } = await runClaude({
-    bin: BIN, args: workArgs(job.model, job.readOnly), prompt: job.prompt, cwd: tree, configDir: conn.configDir, signal,
+    bin: BIN, args: workArgs(job.model, job.readOnly, seen.length ? proofDir(job) : undefined), cwd: tree, configDir: conn.configDir, signal,
+    prompt: seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular:\n\n${seen.join('\n')}` : job.prompt,
     onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
   }).finally(async () => {
     if (!job.readOnly) return
@@ -272,7 +303,7 @@ function keep(conn) {
     socket.onmessage = async (e) => {
       const job = JSON.parse(e.data)
       if (job.t === 'stop') return jobs.get(job.id)?.abort()
-      if (!['chat', 'work', 'push'].includes(job.t)) return
+      if (!['chat', 'work', 'proof', 'push'].includes(job.t)) return
       const abort = new AbortController()
       jobs.set(job.id, abort)
       let buffer = ''
@@ -284,7 +315,9 @@ function keep(conn) {
       }
       try {
         let result
+        let notes
         if (job.t === 'work') result = await work(job, conn, abort.signal, send)
+        else if (job.t === 'proof') notes = (await proof(job, conn, abort.signal, send)).slice(0, 20).map((n) => n.slice(0, 600))
         else if (job.t === 'push') await sendBranch(job)
         else {
           await runClaude({
@@ -297,7 +330,7 @@ function keep(conn) {
         }
         clearTimeout(flush)
         if (buffer) push()
-        send({ t: 'end', id: job.id, ...(result ? { result } : {}) })
+        send({ t: 'end', id: job.id, ...(result ? { result } : {}), ...(notes ? { notes } : {}) })
       } catch (err) {
         clearTimeout(flush)
         if (!abort.signal.aborted) say(new Date().toISOString(), 'falhou:', err.message)
