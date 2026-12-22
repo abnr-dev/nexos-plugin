@@ -10,5 +10,12 @@ O conector fica ligado em segundo plano e volta sozinho quando você abre o Clau
 `node nexos/bin/nexos.mjs conectar <endereço> <código> --nome "Claude 2" --conta <pasta de configuração da outra conta>`.
 
 **O que ele pode fazer aqui.** No chat, o Claude só escreve: roda sem ferramentas, fora dos seus projetos. Para os cards de
-desenvolvimento, você libera cada repositório com `nexos.mjs projeto <chave> <pasta>`; o trabalho acontece numa cópia
-separada (git worktree), com commit local e sem push. O token fica em `~/.nexos/config.json`.
+desenvolvimento, escolha um dos caminhos:
+
+- **GitHub:** rode `/nexos:github` uma vez. Este computador passa a baixar os repositórios que o time escolher no nexos. Cada
+  acesso usa um token de uma hora, só daquele repositório, que não fica gravado. A branch só vai para o GitHub quando alguém
+  clica em **Abrir pull request**; ninguém junta nada sozinho.
+- **Pasta deste computador:** libere com `/nexos:projeto <nome curto>`. O trabalho acontece numa cópia separada, com commit
+  local e sem push.
+
+O token da conexão fica em `~/.nexos/config.json`.

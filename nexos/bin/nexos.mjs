@@ -13,6 +13,7 @@ const CONFIG = join(HOME, 'config.json')
 const PID = join(HOME, 'ligado.pid')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
+const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
 const run = promisify(execFile)
 
 const read = () => {
@@ -139,6 +140,7 @@ function status() {
   say(pid ? `Conector ligado (processo ${pid}).` : 'Conector desligado. Ligue com: nexos.mjs iniciar')
   for (const c of config.connections) say(`- ${c.name}: ${c.url}`)
   if (!config.connections.length) say('Nenhuma conexão. No nexos, abra "Agentes e IAs" e clique em Conectar Claude.')
+  say(`GitHub: ${config.github ? 'liberado' : 'não liberado (nexos.mjs github ligar)'}`)
   for (const [key, dir] of Object.entries(config.projects)) say(`- projeto ${key}: ${dir}`)
 }
 
@@ -158,18 +160,76 @@ const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { maxBuffer: 32 *
 
 // Um card: cópia separada do repositório (worktree), Claude com ferramentas só ali, commit local na branch. Nunca dá push
 // e nunca mexe na pasta em que a pessoa está trabalhando.
-async function work(job, conn, signal, send) {
+async function localCopy(job) {
   const dir = read().projects[job.project]
   if (!dir) throw Object.assign(new Error('projeto não liberado'), { code: 'project_not_allowed' })
-  if (!/^nexos\/card-[a-z0-9-]{1,80}$/.test(job.branch)) throw new Error('branch inválida')
   const tree = join(HOME, 'trabalho', `${job.project}-${basename(job.branch)}`)
-  const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
   if (!existsSync(tree)) {
     const exists = await git(dir, 'rev-parse', '--verify', '--quiet', `refs/heads/${job.branch}`).catch(() => '')
     await git(dir, 'worktree', 'add', ...(exists ? [tree, job.branch] : ['-b', job.branch, tree]))
   }
+  return { tree, start: await git(tree, 'merge-base', 'HEAD', await git(dir, 'rev-parse', 'HEAD')) }
+}
+
+// GitHub: um espelho que só o conector usa e, por card, uma cópia separada. O token vai pelo ambiente e só para o git que
+// fala com o GitHub, sempre a partir do espelho: nunca fica gravado, nem alcança a cópia em que o Claude trabalha.
+const mirrorOf = (repo) => join(HOME, 'github', `${repo.id}.git`)
+const treeOf = (job) => join(HOME, 'trabalho', `github-${job.repo.id}-${basename(job.branch)}`)
+function checkRepo({ repo }) {
+  if (!read().github) throw Object.assign(new Error('GitHub não liberado neste computador'), { code: 'github_not_allowed' })
+  if (!Number.isSafeInteger(repo.id) || !/^[\w.-]+\/[\w.-]+$/.test(repo.name) || !/^[^\s:~^?*[\\]+$/.test(repo.base)) throw new Error('repositório inválido')
+}
+const remote = ({ repo }, ...args) => run('git', ['-C', mirrorOf(repo), '-c', 'credential.helper=', ...args], {
+  maxBuffer: 32 * 1024 * 1024, windowsHide: true,
+  env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: `http.${GITHUB}/.extraheader`, GIT_CONFIG_VALUE_0: `Authorization: Basic ${Buffer.from(`x-access-token:${repo.token}`).toString('base64')}` },
+})
+const address = (repo) => `${GITHUB}/${repo.name}.git`
+const has = (cwd, ref) => git(cwd, 'rev-parse', '--verify', '--quiet', ref).then(() => true, () => false)
+
+async function githubCopy(job) {
+  checkRepo(job)
+  const mirror = mirrorOf(job.repo)
+  if (!existsSync(join(mirror, 'HEAD'))) {
+    mkdirSync(mirror, { recursive: true, mode: 0o700 })
+    await run('git', ['init', '-q', '--bare', mirror], { windowsHide: true })
+  }
+  await remote(job, 'fetch', '-q', '--no-tags', address(job.repo), `+refs/heads/${job.repo.base}:refs/nexos/base`).catch((err) => {
+    throw Object.assign(new Error(err.stderr || err.message), { code: 'repo_fetch_failed' })
+  })
+  const tree = treeOf(job)
+  // Sem commit atual, a cópia ficou pela metade numa vez anterior.
+  if (!existsSync(join(tree, '.git')) || !(await has(tree, 'HEAD')) || !(await has(tree, 'refs/nexos/base'))) {
+    rmSync(tree, { recursive: true, force: true })
+    await run('git', ['init', '-q', tree], { windowsHide: true })
+    await git(tree, 'config', 'core.longpaths', 'true')
+    const again = await has(mirror, `refs/heads/${job.branch}`)
+    await git(tree, 'fetch', '-q', '--no-tags', mirror, '+refs/nexos/base:refs/nexos/base', ...(again ? [`+refs/heads/${job.branch}:refs/nexos/antes`] : []))
+    await run('git', ['-C', tree, 'checkout', '-q', '-b', job.branch, again ? 'refs/nexos/antes' : 'refs/nexos/base'], { windowsHide: true, env: { ...process.env, GIT_LFS_SKIP_SMUDGE: '1' } })
+  }
+  return { tree, start: await git(tree, 'merge-base', 'HEAD', 'refs/nexos/base') }
+}
+
+async function sendBranch(job) {
+  checkBranch(job)
+  checkRepo(job)
+  if (!existsSync(treeOf(job))) throw Object.assign(new Error('a cópia do card não está neste computador'), { code: 'push_failed' })
+  const ref = `refs/heads/${job.branch}`
+  await git(mirrorOf(job.repo), 'fetch', '-q', '--no-tags', treeOf(job), `+${ref}:${ref}`)
+  await remote(job, 'push', '-q', address(job.repo), `${ref}:${ref}`).catch((err) => {
+    throw Object.assign(new Error(err.stderr || err.message), { code: /workflow/i.test(err.stderr) ? 'push_workflow' : 'push_failed' })
+  })
+}
+
+function checkBranch(job) {
+  if (!/^nexos\/card-[a-z0-9-]{1,80}$/.test(job.branch)) throw new Error('branch inválida')
+}
+
+async function work(job, conn, signal, send) {
+  checkBranch(job)
+  const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
+  if (job.repo) step(`Buscando ${job.repo.name} no GitHub`)
+  const { tree, start } = await (job.repo ? githubCopy(job) : localCopy(job))
   step(`Cópia pronta na branch ${job.branch}`)
-  const start = await git(tree, 'merge-base', 'HEAD', await git(dir, 'rev-parse', 'HEAD'))
   const { text } = await runClaude({
     bin: BIN, args: workArgs(job.model), prompt: job.prompt, cwd: tree, configDir: conn.configDir, signal,
     onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
@@ -187,7 +247,7 @@ function keep(conn) {
     const jobs = new Map()
     const socket = new WebSocket(`${conn.url.replace(/^http/, 'ws')}/ws/machine`, { headers: { authorization: `Bearer ${conn.token}` } })
     const send = (ev) => socket.readyState === 1 && socket.send(JSON.stringify(ev))
-    const hello = async () => send({ t: 'hello', projects: Object.keys(read().projects), problem: await claudeProblem(BIN, conn.configDir) })
+    const hello = async () => send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, problem: await claudeProblem(BIN, conn.configDir) })
     let timer
     socket.onopen = () => {
       tries = 0
@@ -198,7 +258,7 @@ function keep(conn) {
     socket.onmessage = async (e) => {
       const job = JSON.parse(e.data)
       if (job.t === 'stop') return jobs.get(job.id)?.abort()
-      if (job.t !== 'chat' && job.t !== 'work') return
+      if (!['chat', 'work', 'push'].includes(job.t)) return
       const abort = new AbortController()
       jobs.set(job.id, abort)
       let buffer = ''
@@ -211,6 +271,7 @@ function keep(conn) {
       try {
         let result
         if (job.t === 'work') result = await work(job, conn, abort.signal, send)
+        else if (job.t === 'push') await sendBranch(job)
         else {
           await runClaude({
             bin: BIN, args: chatArgs(job.system, job.model), prompt: job.prompt, configDir: conn.configDir, signal: abort.signal,
@@ -277,6 +338,12 @@ const commands = {
   parar: () => say(stop() ? 'Conector desligado.' : 'O conector já estava desligado.'),
   status,
   projeto: () => project(args[0], args[1]),
+  github: () => {
+    if (!['ligar', 'desligar'].includes(args[0])) throw new Error('Uso: nexos.mjs github ligar|desligar')
+    write({ ...read(), github: args[0] === 'ligar' })
+    if (stop()) start()
+    say(args[0] === 'ligar' ? 'Pronto: este computador pode baixar os repositórios do GitHub escolhidos no nexos e trabalhar neles.' : 'Este computador não baixa mais repositórios do GitHub.')
+  },
   esquecer: () => {
     const config = read()
     delete config.projects[args[0]?.toLowerCase()]
