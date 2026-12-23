@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
-import { NoProof, prepare, prove } from './prova.mjs'
+import { NoProof, npmEnv, prepare, prove } from './prova.mjs'
 
 const HOME = process.env.NEXOS_HOME ?? join(homedir(), '.nexos')
 const CONFIG = join(HOME, 'config.json')
@@ -16,7 +16,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.6.0'
+const VERSION = '0.7.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -272,8 +272,8 @@ async function work(job, conn, signal, send) {
   if (job.prepare) await prepare(tree, signal, step)
   const seen = job.look && existsSync(proofDir(job)) ? readdirSync(proofDir(job)).filter((f) => f.endsWith('.png')).map((f) => join(proofDir(job), f)) : []
   const { text } = await runClaude({
-    bin: BIN, args: workArgs(job.model, job.readOnly, seen.length ? proofDir(job) : undefined), cwd: tree, configDir: conn.configDir, signal,
-    prompt: seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular:\n\n${seen.join('\n')}` : job.prompt,
+    bin: BIN, args: workArgs(job.model, job.readOnly, seen.length ? proofDir(job) : undefined, job.checks), cwd: tree, env: npmEnv(tree), configDir: conn.configDir, signal,
+    prompt: seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}` : job.prompt,
     onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
   }).finally(async () => {
     if (!job.readOnly) return

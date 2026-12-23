@@ -19,3 +19,8 @@ desenvolvimento, escolha um dos caminhos:
   local e sem push.
 
 O token da conexão fica em `~/.nexos/config.json`.
+
+**O que roda num card.** Só na cópia dele: ler e editar os arquivos, `git status`, `diff`, `log` e `show`, e os testes do projeto
+(`npm test`, `npm run typecheck`, `lint` e `build`, `npx tsc`, `tsx --test`, `vitest run`, `jest`, `eslint` e `node --test`; com pnpm e
+yarn também). O time pode liberar outros comandos do `package.json` nos ajustes do projeto, menos os que têm deploy, publish ou
+release no nome. O `npx` nunca baixa nada: só usa o que o projeto já instalou.

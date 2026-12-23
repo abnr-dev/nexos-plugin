@@ -18,10 +18,14 @@ export const chatArgs = (system, model) => [...base(model), '--safe-mode', '--to
 // Trabalho com código, na cópia do repositório: lê, edita e roda os testes do projeto. Sem rede, sem push e sem os
 // comandos fora da lista; o que não está liberado é recusado, porque não há ninguém para aprovar.
 // readOnly: análise e validação, sem as ferramentas de editar. folder: uma pasta a mais que ele pode ler.
-export const workArgs = (model, readOnly, folder) => [
+// checks: comandos do package.json que o time liberou a mais no projeto. O que publica nunca entra.
+const CHECKS = ['npm test', ...['test', 'typecheck', 'lint', 'build'].map((s) => `npm run ${s}`)].flatMap((c) => [c, c.replace('npm', 'pnpm'), c.replace('npm', 'yarn')])
+  .concat('npx tsc', 'npx tsx --test', 'npx vitest run', 'npx jest', 'npx eslint', 'node --test')
+const extra = (checks) => checks.filter((s) => /^(?!.*(?:deploy|publish|release))[\w:.-]{1,60}$/i.test(s)).map((s) => `npm run ${s}`)
+export const workArgs = (model, readOnly, folder, checks = []) => [
   ...base(model), ...(folder ? ['--add-dir', folder] : []), '--permission-mode', readOnly ? 'default' : 'acceptEdits', '--setting-sources', 'project',
   '--tools', `Read,${readOnly ? '' : 'Edit,Write,'}Glob,Grep,Bash,TodoWrite`, '--allowedTools', 'Read', ...(readOnly ? [] : ['Edit', 'Write']), 'Glob', 'Grep', 'TodoWrite',
-  'Bash(git status:*)', 'Bash(git diff:*)', 'Bash(git log:*)', 'Bash(ls:*)', 'Bash(npm test:*)', 'Bash(npm run test:*)', 'Bash(npm run typecheck:*)', 'Bash(npm run lint:*)', 'Bash(npm run build:*)',
+  ...['git status', 'git diff', 'git log', 'git show', 'ls', 'file', ...CHECKS, ...extra(checks)].map((c) => `Bash(${c}:*)`),
 ]
 
 // O ambiente sem os segredos do nexos e sem as marcas de outra sessão do Claude Code que tenha aberto este processo.
@@ -47,9 +51,9 @@ export function claudeProblem(bin, configDir) {
 
 // onText: o texto aos pedaços. onTool: cada ferramenta usada (só existe no trabalho com código).
 // files: PDF e imagens (name, mime, data em base64) que vão dentro do pedido, sem passar pelo disco.
-export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), configDir, signal, onText, onTool }) {
+export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), configDir, env = {}, signal, onText, onTool }) {
   return new Promise((ok, fail) => {
-    const child = spawn(...command(bin, files.length ? [...args, '--input-format', 'stream-json'] : args), { cwd, env: claudeEnv(process.env, configDir), windowsHide: true, signal })
+    const child = spawn(...command(bin, files.length ? [...args, '--input-format', 'stream-json'] : args), { cwd, env: { ...claudeEnv(process.env, configDir), ...env }, windowsHide: true, signal })
     let rest = ''
     let stderr = ''
     let wrote = false

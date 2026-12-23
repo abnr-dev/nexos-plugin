@@ -23,6 +23,12 @@ const readPackage = (tree) => {
     return null
   }
 }
+// npx nunca baixa nada: só roda o que o projeto já instalou. No Windows, comando escrito como VAR=valor só funciona no bash do Git.
+export function npmEnv(tree) {
+  const unix = Object.values(readPackage(tree)?.scripts ?? {}).some((s) => /(^|&&\s*)[A-Z_][A-Z0-9_]*=\S/.test(s))
+  const bash = win && unix && [process.env.CLAUDE_CODE_GIT_BASH_PATH, join(process.env.PROGRAMFILES ?? 'C:/Program Files', 'Git/bin/bash.exe'), join(process.env.LOCALAPPDATA ?? 'C:/', 'Programs/Git/bin/bash.exe')].find((p) => p && existsSync(p))
+  return { npm_config_yes: 'false', ...(bash ? { npm_config_script_shell: bash } : {}) }
+}
 // Os comandos são fixos (nada vem do card), por isso podem passar pelo terminal, que no Windows é quem acha o npm.
 const shell = (command, cwd, signal, timeout) => run(command, { cwd, signal, timeout, shell: true, windowsHide: true, maxBuffer: 32 * 1024 * 1024, env: claudeEnv(process.env) })
 
@@ -87,7 +93,7 @@ async function open(tree, wanted, signal, step) {
   if (!existsSync(join(tree, 'node_modules')) && Object.keys({ ...pack.dependencies, ...pack.devDependencies }).length) throw new NoProof('as dependências do projeto não foram instaladas')
   step(`Abrindo o projeto com npm run ${script}`)
   const port = await freePort()
-  const child = spawn(`npm run ${script}`, { cwd: tree, shell: true, windowsHide: true, detached: !win, env: { ...claudeEnv(process.env), PORT: String(port), BROWSER: 'none', NO_COLOR: '1', NEXT_TELEMETRY_DISABLED: '1' } })
+  const child = spawn(`npm run ${script}`, { cwd: tree, shell: true, windowsHide: true, detached: !win, env: { ...claudeEnv(process.env), ...npmEnv(tree), PORT: String(port), BROWSER: 'none', NO_COLOR: '1', NEXT_TELEMETRY_DISABLED: '1' } })
   let out = ''
   const add = (d) => (out = (out + d).slice(-20_000))
   child.stdout.on('data', add)
@@ -193,6 +199,8 @@ async function visit(tab, url, size) {
     tab.on('Network.loadingFinished', () => (busy--, (quiet = Date.now()))),
     tab.on('Network.loadingFailed', () => (busy--, (quiet = Date.now()))),
   ]
+  // De uma página vazia: com #id, ir para o mesmo endereço só rolaria a tela, sem carregar de novo.
+  await tab.call('Page.navigate', { url: 'about:blank' })
   const { errorText } = await tab.call('Page.navigate', { url })
   if (errorText) throw new NoProof(`a tela não abriu (${errorText})`)
   // Pronta: carregou e a rede parou por meio segundo. Página que nunca para de pedir coisas tem limite.
@@ -205,7 +213,8 @@ async function visit(tab, url, size) {
 }
 
 // Os quadros da tela viram um vídeo dentro do próprio navegador, que já sabe gravar vídeo.
-async function record(chrome, tab, size) {
+// stay: a parte da tela que mudou já está à vista; fica nela em vez de rolar a página.
+async function record(chrome, tab, size, stay) {
   const frames = []
   const off = tab.on('Page.screencastFrame', (p) => {
     frames.push({ data: p.data, at: p.metadata.timestamp })
@@ -214,7 +223,8 @@ async function record(chrome, tab, size) {
   await tab.call('Page.startScreencast', { format: 'jpeg', quality: 70, maxWidth: size.width, maxHeight: size.height, everyNthFrame: 2 })
   await wait(700)
   // Rola a página inteira, devagar, até 10 segundos.
-  await tab.js(`(async () => { const end = document.documentElement.scrollHeight - innerHeight; const ms = Math.min(10000, Math.max(800, end * 1.6)); const t0 = performance.now(); for (;;) { const k = Math.min(1, (performance.now() - t0) / ms); scrollTo({ top: end * k, behavior: 'instant' }); if (k === 1) return; await new Promise(requestAnimationFrame) } })()`)
+  if (stay) await wait(5000)
+  else await tab.js(`(async () => { const end = document.documentElement.scrollHeight - innerHeight; const ms = Math.min(10000, Math.max(800, end * 1.6)); const t0 = performance.now(); for (;;) { const k = Math.min(1, (performance.now() - t0) / ms); scrollTo({ top: end * k, behavior: 'instant' }); if (k === 1) return; await new Promise(requestAnimationFrame) } })()`)
   await wait(700)
   await tab.call('Page.stopScreencast')
   off()
@@ -279,6 +289,27 @@ function webm(width, height, chunks) {
   ])
 }
 
+const shoot = async (tab, clip) => Buffer.from((await tab.call('Page.captureScreenshot', { format: 'png', ...(clip ? { clip: { ...clip, scale: 1 }, captureBeyondViewport: true } : {}) })).data, 'base64')
+
+// Põe à vista a parte da tela com aquele id. false: ela não existe.
+async function reach(tab, page) {
+  const id = page.split('#')[1]
+  if (!id) return true
+  const there = await tab.js(`(() => { const el = document.getElementById(${JSON.stringify(id)}); if (!el) return false; const top = el.getBoundingClientRect().top + scrollY; scrollTo({ top: Math.max(0, top - Math.max(16, (innerHeight - el.offsetHeight) / 2)), behavior: 'instant' }); return true })()`)
+  // O que entra em cena ao rolar, e as imagens que só carregam quando aparecem.
+  await wait(1200)
+  return there
+}
+
+// A página inteira, até 5 telas de altura. Passa por ela antes, para o que só carrega ao rolar.
+async function whole(tab, size) {
+  const height = await tab.js('document.documentElement.scrollHeight')
+  if (height <= size.height + 40) return null
+  await tab.js(`(async () => { for (let y = 0; y < Math.min(${size.height * 5}, document.documentElement.scrollHeight); y += innerHeight * 0.8) { scrollTo({ top: y, behavior: 'instant' }); await new Promise((r) => setTimeout(r, 200)) } scrollTo({ top: 0, behavior: 'instant' }) })()`)
+  await wait(500)
+  return { x: 0, y: 0, width: size.width, height: Math.min(height, size.height * 5) }
+}
+
 // Devolve os arquivos em `out` e o que houver a observar. Lança NoProof quando não dá para provar nada.
 export async function prove({ tree, script, pages, out, signal, step }) {
   await prepare(tree, signal, step)
@@ -291,6 +322,9 @@ export async function prove({ tree, script, pages, out, signal, step }) {
     const files = []
     const notes = []
     const tab = await chrome.tab()
+    // Com o movimento do site, mesmo que este computador peça menos.
+    const motion = (value) => tab.call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value }] })
+    await motion('no-preference')
     for (const [i, page] of pages.entries()) {
       for (const size of SIZES) {
         signal.throwIfAborted()
@@ -303,19 +337,45 @@ export async function prove({ tree, script, pages, out, signal, step }) {
           break
         }
         if (status >= 400 && size === SIZES[0]) notes.push(`${page} respondeu com erro ${status}`)
-        const { data } = await tab.call('Page.captureScreenshot', { format: 'png' })
-        const path = join(out, `${i + 1}-${size.name}.png`)
-        writeFileSync(path, Buffer.from(data, 'base64'))
-        files.push({ kind: 'print', path, label: `${page} no ${size.name}`, width: size.width, height: size.height })
-        step(`Print: ${page} no ${size.name}`)
+        const print = (data, name, label, height = size.height) => {
+          const path = join(out, `${i + 1}-${size.name}${name}.png`)
+          writeFileSync(path, data)
+          files.push({ kind: 'print', path, page, label: `${page} no ${size.name}${label}`, width: size.width, height })
+          step(`Print: ${page} no ${size.name}${label}`)
+        }
+        const part = page.includes('#')
+        const found = await reach(tab, page)
+        if (!found && size === SIZES[0]) notes.push(`${page}: não achei essa parte na tela, o print é da página`)
+        const clip = part && found ? null : await whole(tab, size)
+        const first = await shoot(tab, clip)
+        print(first, '', '', clip?.height)
+        if (clip) continue
+        // Tela que se mexe: um segundo momento e, no computador, como fica para quem pediu menos movimento.
+        await wait(1500)
+        const second = await shoot(tab)
+        if (second.equals(first)) continue
+        print(second, '-depois', ', um momento depois')
+        if (size !== SIZES[0]) continue
+        await motion('reduce')
+        try {
+          await visit(tab, site.url + page, size)
+          await reach(tab, page)
+          const calm = await shoot(tab)
+          print(calm, '-calmo', ', com movimento reduzido')
+          await wait(1500)
+          if (!(await shoot(tab)).equals(calm)) notes.push(`${page}: com movimento reduzido, algo na tela continua se mexendo`)
+        } finally {
+          await motion('no-preference')
+        }
       }
     }
     if (!files.length) throw new NoProof(notes.join('; '))
     // O vídeo é da primeira tela que abriu.
-    const first = files[0].label.split(' no ')[0]
+    const first = files[0].page
     try {
       await visit(tab, site.url + first, SIZES[0])
-      const made = await record(chrome, tab, SIZES[0])
+      const stay = first.includes('#') && (await reach(tab, first))
+      const made = await record(chrome, tab, SIZES[0], stay)
       if (made) {
         const path = join(out, 'video.webm')
         writeFileSync(path, made)
