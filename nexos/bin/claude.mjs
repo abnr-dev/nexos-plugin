@@ -46,9 +46,10 @@ export function claudeProblem(bin, configDir) {
 }
 
 // onText: o texto aos pedaços. onTool: cada ferramenta usada (só existe no trabalho com código).
-export function runClaude({ bin, args, prompt, cwd = tmpdir(), configDir, signal, onText, onTool }) {
+// files: PDF e imagens (name, mime, data em base64) que vão dentro do pedido, sem passar pelo disco.
+export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), configDir, signal, onText, onTool }) {
   return new Promise((ok, fail) => {
-    const child = spawn(...command(bin, args), { cwd, env: claudeEnv(process.env, configDir), windowsHide: true, signal })
+    const child = spawn(...command(bin, files.length ? [...args, '--input-format', 'stream-json'] : args), { cwd, env: claudeEnv(process.env, configDir), windowsHide: true, signal })
     let rest = ''
     let stderr = ''
     let wrote = false
@@ -84,6 +85,8 @@ export function runClaude({ bin, args, prompt, cwd = tmpdir(), configDir, signal
       ok({ text: result.result ?? '', costUsd: result.total_cost_usd ?? 0 })
     })
     child.stdin.on('error', () => {})
-    child.stdin.end(prompt)
+    if (!files.length) return child.stdin.end(prompt)
+    const seen = files.map((f) => ({ type: f.mime === 'application/pdf' ? 'document' : 'image', source: { type: 'base64', media_type: f.mime, data: f.data } }))
+    child.stdin.end(`${JSON.stringify({ type: 'user', message: { role: 'user', content: [...seen, { type: 'text', text: prompt }] } })}\n`)
   })
 }

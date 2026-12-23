@@ -16,7 +16,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.5.0'
+const VERSION = '0.6.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -321,7 +321,7 @@ function keep(conn) {
         else if (job.t === 'push') await sendBranch(job)
         else {
           await runClaude({
-            bin: BIN, args: chatArgs(job.system, job.model), prompt: job.prompt, configDir: conn.configDir, signal: abort.signal,
+            bin: BIN, args: chatArgs(job.system, job.model), prompt: job.prompt, files: job.files ?? [], configDir: conn.configDir, signal: abort.signal,
             onText: (t) => {
               buffer += t
               flush ??= setTimeout(push, 30)
