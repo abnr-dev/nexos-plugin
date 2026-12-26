@@ -17,13 +17,13 @@ export const chatArgs = (system, model) => [...base(model), '--safe-mode', '--to
 
 // Trabalho com código, na cópia do repositório: lê, edita e roda os testes do projeto. Sem rede, sem push e sem os
 // comandos fora da lista; o que não está liberado é recusado, porque não há ninguém para aprovar.
-// readOnly: análise e validação, sem as ferramentas de editar. folder: uma pasta a mais que ele pode ler.
+// readOnly: análise e validação, sem as ferramentas de editar. folders: pastas a mais que ele pode ler.
 // checks: comandos do package.json que o time liberou a mais no projeto. O que publica nunca entra.
 const CHECKS = ['npm test', ...['test', 'typecheck', 'lint', 'build'].map((s) => `npm run ${s}`)].flatMap((c) => [c, c.replace('npm', 'pnpm'), c.replace('npm', 'yarn')])
   .concat('npx tsc', 'npx tsx --test', 'npx vitest run', 'npx jest', 'npx eslint', 'node --test')
 const extra = (checks) => checks.filter((s) => /^(?!.*(?:deploy|publish|release))[\w:.-]{1,60}$/i.test(s)).map((s) => `npm run ${s}`)
-export const workArgs = (model, readOnly, folder, checks = []) => [
-  ...base(model), ...(folder ? ['--add-dir', folder] : []), '--permission-mode', readOnly ? 'default' : 'acceptEdits', '--setting-sources', 'project',
+export const workArgs = (model, readOnly, folders = [], checks = []) => [
+  ...base(model), ...folders.flatMap((f) => ['--add-dir', f]), '--permission-mode', readOnly ? 'default' : 'acceptEdits', '--setting-sources', 'project',
   '--tools', `Read,${readOnly ? '' : 'Edit,Write,'}Glob,Grep,Bash,TodoWrite`, '--allowedTools', 'Read', ...(readOnly ? [] : ['Edit', 'Write']), 'Glob', 'Grep', 'TodoWrite',
   ...['git status', 'git diff', 'git log', 'git show', 'ls', 'file', ...CHECKS, ...extra(checks)].map((c) => `Bash(${c}:*)`),
 ]

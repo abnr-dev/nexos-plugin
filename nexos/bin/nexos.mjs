@@ -16,7 +16,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.7.0'
+const VERSION = '0.8.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -256,6 +256,25 @@ async function proof(job, conn, signal, send) {
   }
 }
 
+// Os anexos do card, também fora da cópia. O nome vem de fora: só letras, números, ponto e traço chegam ao disco.
+const attachedDir = (job) => join(HOME, 'anexos', basename(job.repo ? treeOf(job) : `${job.project}-${basename(job.branch)}`))
+async function download({ attached }, dir, conn, signal) {
+  rmSync(dir, { recursive: true, force: true })
+  if (!attached?.files.length) return []
+  mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const out = []
+  for (const [i, f] of attached.files.entries()) {
+    const res = await fetch(`${conn.url}/api/machine/files/${encodeURIComponent(attached.ticket)}/${encodeURIComponent(f.id)}`, { headers: { authorization: `Bearer ${conn.token}` }, signal })
+    if (!res.ok) throw new Error(`o anexo ${f.name} não chegou (${res.status})`)
+    const path = join(dir, `${i + 1}-${f.name.replace(/[^\p{L}\p{N}.-]+/gu, '-').slice(-80)}`)
+    writeFileSync(path, Buffer.from(await res.arrayBuffer()), { mode: 0o600 })
+    out.push(path)
+  }
+  return out
+}
+
+const opened = (paths) => (paths.length ? `\n\n## Onde estão os anexos\n\nAbra com a ferramenta Read as imagens e os PDFs antes de começar. Você não consegue copiar imagens daqui para o projeto: se a mudança precisar disso, diga no resumo.\n\n${paths.join('\n')}` : '')
+
 async function work(job, conn, signal, send) {
   checkBranch(job)
   const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
@@ -271,11 +290,15 @@ async function work(job, conn, signal, send) {
   const before = await git(tree, 'rev-parse', 'HEAD')
   if (job.prepare) await prepare(tree, signal, step)
   const seen = job.look && existsSync(proofDir(job)) ? readdirSync(proofDir(job)).filter((f) => f.endsWith('.png')).map((f) => join(proofDir(job), f)) : []
+  const extras = attachedDir(job)
+  const attached = await download(job, extras, conn, signal)
+  if (attached.length) step(attached.length === 1 ? 'Abrindo 1 anexo' : `Abrindo ${attached.length} anexos`)
   const { text } = await runClaude({
-    bin: BIN, args: workArgs(job.model, job.readOnly, seen.length ? proofDir(job) : undefined, job.checks), cwd: tree, env: npmEnv(tree), configDir: conn.configDir, signal,
-    prompt: seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}` : job.prompt,
+    bin: BIN, args: workArgs(job.model, job.readOnly, [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : [])], job.checks), cwd: tree, env: npmEnv(tree), configDir: conn.configDir, signal,
+    prompt: seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached)}` : `${job.prompt}${opened(attached)}`,
     onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
   }).finally(async () => {
+    rmSync(extras, { recursive: true, force: true })
     if (!job.readOnly) return
     await git(tree, 'reset', '-q', '--hard', before)
     await git(tree, 'clean', '-fdq')

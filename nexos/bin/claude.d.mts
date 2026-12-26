@@ -1,6 +1,6 @@
 export class ClaudeError extends Error { code: string; constructor(code: string, detail?: string) }
 export function chatArgs(system: string, model?: string | null): string[]
-export function workArgs(model?: string | null, readOnly?: boolean, folder?: string): string[]
+export function workArgs(model?: string | null, readOnly?: boolean, folders?: string[]): string[]
 export function claudeEnv(env: Record<string, string | undefined>, configDir?: string): Record<string, string | undefined>
 export function claudeProblem(bin: string, configDir?: string): Promise<string | null>
 export function runClaude(opts: {
