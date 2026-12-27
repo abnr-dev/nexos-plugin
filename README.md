@@ -9,6 +9,10 @@ Liga o Claude Code do seu computador (ou de um VPS) aos agentes do nexos. Precis
 O conector fica ligado em segundo plano e volta sozinho quando você abre o Claude Code. Para mais de uma conta, rode
 `node nexos/bin/nexos.mjs conectar <endereço> <código> --nome "Claude 2" --conta <pasta de configuração da outra conta>`.
 
+**Atualizações.** O plugin se atualiza sozinho: quando sai versão nova, o conector a baixa deste repositório pelo Claude Code e troca de
+versão quando não há nada rodando. Se não conseguir, o nexos mostra o comando. Para não atualizar sozinho:
+`node nexos/bin/nexos.mjs atualizar desligar`.
+
 **O que ele pode fazer aqui.** No chat, o Claude só escreve: roda sem ferramentas, fora dos seus projetos. Para os cards de
 desenvolvimento, escolha um dos caminhos:
 

@@ -50,7 +50,7 @@ export function claudeEnv(env, configDir) {
 const failure = (text) => new ClaudeError(/log ?in|authenticat|oauth|401/i.test(text) ? 'engine_login' : /limit|429|credit/i.test(text) ? 'engine_limit' : 'engine_failed', text.slice(0, 400))
 
 // NEXOS_CLAUDE_BIN pode apontar para o arquivo .js do Claude Code instalado pelo npm (no Windows o .cmd não abre direto).
-const command = (bin, args) => (/\.[cm]?js$/.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args])
+export const command = (bin, args) => (/\.[cm]?js$/.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args])
 
 // null quando está instalado e logado; senão o código do motivo.
 export function claudeProblem(bin, configDir) {

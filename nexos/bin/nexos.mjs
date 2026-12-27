@@ -7,6 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { fetchNew, newer } from './atualiza.mjs'
 import { browseArgs, chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
 import { refuse, stepsOf } from './guarda.mjs'
 import { NoProof, npmEnv, prepare, prove } from './prova.mjs'
@@ -18,7 +19,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.10.0'
+const VERSION = '0.11.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -82,7 +83,7 @@ function copyBin() {
   const from = dirname(fileURLToPath(import.meta.url))
   if (resolve(from) === resolve(COPY)) return
   mkdirSync(COPY, { recursive: true, mode: 0o700 })
-  for (const f of ['nexos.mjs', 'claude.mjs', 'guarda.mjs', 'prova.mjs']) copyFileSync(join(from, f), join(COPY, f))
+  for (const f of ['nexos.mjs', 'atualiza.mjs', 'claude.mjs', 'guarda.mjs', 'prova.mjs']) copyFileSync(join(from, f), join(COPY, f))
 }
 const unitText = () => `[Unit]\nDescription=Conector do nexos\nAfter=network-online.target\n\n[Service]\nExecStart="${process.execPath}" "${join(COPY, 'nexos.mjs')}" ligar\nEnvironment="PATH=${process.env.PATH}"\nEnvironment="NEXOS_HOME=${HOME}"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n`
 
@@ -453,6 +454,50 @@ async function browse(job, conn, signal, send) {
   return { text: text.slice(0, 20_000), session, ...(job.act && shot ? { shot } : {}) }
 }
 
+// A versão nova baixa sem atrapalhar ninguém, e a troca espera: só acontece quando não há resposta, card nem prova em andamento.
+const RETRY = 30 * 60_000
+const working = [] // de cada ligação: há algo em andamento?
+let updating = false
+let tried = 0
+let failed = false
+async function update(version, tell) {
+  if (updating || !newer(String(version), VERSION) || Date.now() - tried < RETRY) return
+  if (read().atualizar === false) {
+    // A pessoa prefere na mão: o nexos volta a mostrar o comando.
+    if (!failed) { failed = true; tell() }
+    return
+  }
+  updating = true
+  tried = Date.now()
+  try {
+    const { plugin, connections } = read()
+    const file = await fetchNew(BIN, VERSION, plugin?.configDir).catch((err) => {
+      const other = connections.find((c) => c.configDir)?.configDir
+      if (!other || plugin?.configDir) throw err
+      return fetchNew(BIN, VERSION, other)
+    })
+    say(new Date().toISOString(), 'versão nova baixada, trocando assim que nada estiver rodando')
+    while (working.some((busy) => busy())) await sleep(1000)
+    const out = openSync(LOG, 'a')
+    const child = spawn(process.execPath, [file, 'trocar'], { detached: true, stdio: ['ignore', out, out], windowsHide: true, cwd: HOME })
+    closeSync(out)
+    // Como serviço, quem liga de novo é o sistema, já com a cópia nova.
+    if (hasUnit()) {
+      if (await new Promise((ok) => child.on('exit', ok)) === 0) process.exit(0)
+      throw new Error('a cópia do serviço não foi trocada')
+    }
+    child.unref()
+    // Ainda aqui depois disso: a troca não aconteceu.
+    await sleep(60_000)
+    throw new Error('o conector novo não assumiu')
+  } catch (err) {
+    say(new Date().toISOString(), 'não atualizou sozinho:', String(err.stderr || err.message).trim().slice(0, 400))
+    failed = true
+    updating = false
+    tell()
+  }
+}
+
 // Uma ligação com um nexos. O trabalho de um card não depende dela: se cair (o nexos reiniciou, a internet oscilou), o Claude
 // segue, e o que ele fez espera aqui até o nexos pedir de novo com o mesmo id.
 const AWAY = 20 * 60_000 // sem o nexos por mais que isto, o trabalho para
@@ -467,6 +512,8 @@ function keep(conn) {
   let heard = 0
   let beats = false
   const live = () => socket?.readyState === 1
+  working.push(() => [...jobs.values()].some((e) => !e.end || (e.kept && !e.claimed)))
+  let hello = async () => {}
   const send = (ev) => live() && socket.send(JSON.stringify(ev))
 
   // Passos e fim de um trabalho. Enquanto ninguém do outro lado o acompanha, ficam guardados.
@@ -547,9 +594,9 @@ function keep(conn) {
     socket = mine
     heard = Date.now()
     beats = false
-    const hello = async () => {
+    hello = async () => {
       const problem = await claudeProblem(BIN, conn.configDir)
-      if (socket === mine) send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, chrome: !!read().chrome, version: VERSION, problem })
+      if (socket === mine) send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, chrome: !!read().chrome, version: VERSION, updateFailed: failed, problem })
     }
     let timer
     let watch
@@ -600,6 +647,7 @@ function keep(conn) {
       if (over) return
       const job = JSON.parse(e.data)
       if (job.t === 'beat') beats = true
+      else if (job.t === 'update') void update(job.version, () => hello())
       else if (job.t === 'stop') jobs.get(job.id)?.abort.abort()
       else if (['chat', 'work', 'proof', 'push', 'browse'].includes(job.t)) void take(job)
     }
@@ -660,16 +708,34 @@ const commands = {
   },
   // Ao abrir o Claude Code: se há conexão e o conector está parado, liga. Sem conexão, fica calado.
   sessao: () => {
-    if (!read().connections.length) return
-    if (existsSync(COPY)) copyBin()
-    // O plugin foi atualizado e o conector ainda é o antigo: troca.
-    const old = !existsSync(RUNNING_VERSION) || readFileSync(RUNNING_VERSION, 'utf8') !== VERSION
+    const config = read()
+    if (!config.connections.length) return
+    // Onde este plugin está instalado, para o conector saber qual Claude Code atualizar.
+    const configDir = process.env.CLAUDE_CONFIG_DIR
+    if (config.plugin?.configDir !== configDir) write({ ...config, plugin: { ...(configDir ? { configDir } : {}) } })
+    const last = existsSync(RUNNING_VERSION) ? readFileSync(RUNNING_VERSION, 'utf8') : ''
+    // O plugin foi atualizado e o conector ainda é o antigo: troca. Nunca para trás: outra conta do Claude Code pode ter um plugin mais velho.
+    if (existsSync(COPY) && !newer(last, VERSION)) copyBin()
+    const old = newer(VERSION, last)
     if (old && running()) stop()
     start()
   },
+  versao: () => say(VERSION),
+  // Chamado pelo conector antigo, já parado de trabalhar: este, da versão nova, toma o lugar dele.
+  trocar: () => {
+    if (existsSync(COPY)) copyBin()
+    if (hasUnit()) return
+    stop()
+    start()
+  },
+  atualizar: () => {
+    if (!['ligar', 'desligar'].includes(args[0])) throw new Error('Uso: nexos.mjs atualizar ligar|desligar')
+    write({ ...read(), atualizar: args[0] === 'ligar' })
+    say(args[0] === 'ligar' ? 'Pronto: o plugin do nexos se atualiza sozinho.' : 'O plugin do nexos não se atualiza mais sozinho. O nexos avisa quando houver versão nova.')
+  },
 }
 try {
-  if (!commands[command]) throw new Error(`Comandos: ${Object.keys(commands).filter((c) => c !== 'sessao').join(', ')}`)
+  if (!commands[command]) throw new Error(`Comandos: ${Object.keys(commands).filter((c) => !['sessao', 'trocar', 'versao'].includes(c)).join(', ')}`)
   await commands[command]()
 } catch (err) {
   console.error(err.cause?.code === 'ECONNREFUSED' ? 'O nexos não respondeu nesse endereço. Ele está aberto?' : err.message)
