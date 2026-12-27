@@ -1,7 +1,7 @@
 {
   "name": "nexos",
   "displayName": "nexos",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Liga o Claude Code deste computador aos agentes do nexos, o chat do time. No chat o Claude só conversa, sem ferramentas; código, só nos projetos que você liberar aqui.",
   "author": { "name": "abnr-dev", "url": "https://github.com/abnr-dev" }
 }

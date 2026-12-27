@@ -4,6 +4,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
@@ -16,7 +17,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.8.0'
+const VERSION = '0.9.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -232,6 +233,18 @@ function checkBranch(job) {
 // Os prints ficam fora da cópia do repositório, para nunca entrarem num commit.
 const proofDir = (job) => join(HOME, 'provas', basename(job.repo ? treeOf(job) : `${job.project}-${basename(job.branch)}`))
 
+// O nexos pode estar reiniciando bem na hora de baixar ou enviar um arquivo: insiste por um minuto antes de desistir.
+// O código que libera o arquivo muda quando a ligação volta, por isso o endereço é montado a cada vez.
+async function insist(signal, ask) {
+  for (let i = 0; ; i++) {
+    const res = await ask().catch((err) => {
+      if (signal.aborted || i >= 12) throw err
+    })
+    if (res && (res.ok || i >= 12 || ![404, 429, 500, 502, 503, 504].includes(res.status))) return res
+    await sleep(5000, undefined, { signal })
+  }
+}
+
 async function proof(job, conn, signal, send) {
   checkBranch(job)
   const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
@@ -240,10 +253,17 @@ async function proof(job, conn, signal, send) {
   rmSync(out, { recursive: true, force: true })
   try {
     const { files, notes } = await prove({ tree, script: job.script, pages: job.pages, out, signal, step })
-    for (const f of files) {
-      const q = new URLSearchParams({ kind: f.kind, label: f.label, w: f.width, h: f.height })
-      const res = await fetch(`${conn.url}/api/machine/proof/${job.ticket}?${q}`, { method: 'POST', headers: { authorization: `Bearer ${conn.token}`, 'content-type': 'application/octet-stream' }, body: readFileSync(f.path), signal })
-      if (!res.ok) notes.push(`${f.label}: o nexos não recebeu (${res.status})`)
+    // A ligação caiu e voltou no meio do envio: o nexos começou a prova do zero, e o envio também recomeça.
+    for (let sent; sent !== job.ticket;) {
+      sent = job.ticket
+      const missed = []
+      for (const f of files) {
+        const q = new URLSearchParams({ kind: f.kind, label: f.label, w: f.width, h: f.height })
+        const res = await insist(signal, () => (sent === job.ticket ? fetch(`${conn.url}/api/machine/proof/${sent}?${q}`, { method: 'POST', headers: { authorization: `Bearer ${conn.token}`, 'content-type': 'application/octet-stream' }, body: readFileSync(f.path), signal }) : Promise.resolve({ status: 0 })))
+        if (sent !== job.ticket) break
+        if (!res.ok) missed.push(`${f.label}: o nexos não recebeu (${res.status})`)
+      }
+      if (sent === job.ticket) return [...notes, ...missed]
     }
     return notes
   } catch (err) {
@@ -258,13 +278,14 @@ async function proof(job, conn, signal, send) {
 
 // Os anexos do card, também fora da cópia. O nome vem de fora: só letras, números, ponto e traço chegam ao disco.
 const attachedDir = (job) => join(HOME, 'anexos', basename(job.repo ? treeOf(job) : `${job.project}-${basename(job.branch)}`))
-async function download({ attached }, dir, conn, signal) {
+async function download(job, dir, conn, signal) {
+  const files = job.attached?.files ?? []
   rmSync(dir, { recursive: true, force: true })
-  if (!attached?.files.length) return []
+  if (!files.length) return []
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const out = []
-  for (const [i, f] of attached.files.entries()) {
-    const res = await fetch(`${conn.url}/api/machine/files/${encodeURIComponent(attached.ticket)}/${encodeURIComponent(f.id)}`, { headers: { authorization: `Bearer ${conn.token}` }, signal })
+  for (const [i, f] of files.entries()) {
+    const res = await insist(signal, () => fetch(`${conn.url}/api/machine/files/${encodeURIComponent(job.attached.ticket)}/${encodeURIComponent(f.id)}`, { headers: { authorization: `Bearer ${conn.token}` }, signal }))
     if (!res.ok) throw new Error(`o anexo ${f.name} não chegou (${res.status})`)
     const path = join(dir, `${i + 1}-${f.name.replace(/[^\p{L}\p{N}.-]+/gu, '-').slice(-80)}`)
     writeFileSync(path, Buffer.from(await res.arrayBuffer()), { mode: 0o600 })
@@ -309,72 +330,156 @@ async function work(job, conn, signal, send) {
   return { summary: text.slice(0, 50_000), branch: job.branch, commit: head === start ? null : head, files: files.slice(0, 20_000), diff: diff.slice(0, 400_000) }
 }
 
+// Uma ligação com um nexos. O trabalho de um card não depende dela: se cair (o nexos reiniciou, a internet oscilou), o Claude
+// segue, e o que ele fez espera aqui até o nexos pedir de novo com o mesmo id.
+const AWAY = 20 * 60_000 // sem o nexos por mais que isto, o trabalho para
+const UNCLAIMED = 90_000 // o nexos voltou e não quis mais este trabalho
+const DONE_KEPT = 30 * 60_000
+const SILENCE = 70_000 // sem sinal por mais que isto, a ligação morreu (o computador dormiu, a rede mudou)
+
 function keep(conn) {
+  const jobs = new Map()
+  let socket
   let tries = 0
+  let heard = 0
+  let beats = false
+  const live = () => socket?.readyState === 1
+  const send = (ev) => live() && socket.send(JSON.stringify(ev))
+
+  // Passos e fim de um trabalho. Enquanto ninguém do outro lado o acompanha, ficam guardados.
+  const tell = (entry, ev) => {
+    if (entry.claimed && live()) return send(ev)
+    if (ev.t === 'step' && entry.missed.length < 200) entry.missed.push(ev)
+  }
+  const claim = (entry, job) => {
+    clearTimeout(entry.alone)
+    Object.assign(entry.job, { ticket: job.ticket, attached: job.attached })
+    entry.claimed = true
+    for (const ev of entry.missed.splice(0)) send(ev)
+    if (entry.end) send(entry.end)
+  }
+  const orphan = (entry, ms) => {
+    clearTimeout(entry.alone)
+    if (!entry.end) entry.alone = setTimeout(() => entry.abort.abort(), ms)
+  }
+
+  async function take(job) {
+    const known = jobs.get(job.id)
+    if (known) return claim(known, job)
+    const entry = { job, abort: new AbortController(), kept: job.t === 'work' || job.t === 'proof', claimed: true, missed: [], end: null, alone: undefined }
+    // Dois trabalhos na mesma cópia se atropelam: o que ficou para trás sai antes.
+    const same = entry.kept ? [...jobs.values()].filter((e) => e.kept && !e.end && e.job.branch === job.branch && e.job.repo?.id === job.repo?.id && e.job.project === job.project) : []
+    jobs.set(job.id, entry)
+    entry.finished = (async () => {
+      for (const e of same) e.abort.abort()
+      await Promise.all(same.map((e) => e.finished))
+      const end = await perform(job, entry, (ev) => tell(entry, ev))
+      clearTimeout(entry.alone)
+      entry.end = end
+      tell(entry, end)
+      // A prova sempre recomeça: o nexos limpa os prints quando pede de novo.
+      if (job.t === 'work' && !entry.abort.signal.aborted) setTimeout(() => jobs.delete(job.id), DONE_KEPT).unref()
+      else jobs.delete(job.id)
+    })()
+  }
+
+  async function perform(job, { abort }, send) {
+    let buffer = ''
+    let flush
+    const push = () => {
+      flush = undefined
+      send({ t: 'text', id: job.id, text: buffer })
+      buffer = ''
+    }
+    try {
+      abort.signal.throwIfAborted()
+      let result
+      let notes
+      if (job.t === 'work') result = await work(job, conn, abort.signal, send)
+      else if (job.t === 'proof') notes = (await proof(job, conn, abort.signal, send)).slice(0, 20).map((n) => n.slice(0, 600))
+      else if (job.t === 'push') await sendBranch(job)
+      else {
+        await runClaude({
+          bin: BIN, args: chatArgs(job.system, job.model), prompt: job.prompt, files: job.files ?? [], configDir: conn.configDir, signal: abort.signal,
+          onText: (t) => {
+            buffer += t
+            flush ??= setTimeout(push, 30)
+          },
+        })
+      }
+      clearTimeout(flush)
+      if (buffer) push()
+      return { t: 'end', id: job.id, ...(result ? { result } : {}), ...(notes ? { notes } : {}) }
+    } catch (err) {
+      clearTimeout(flush)
+      if (!abort.signal.aborted) say(new Date().toISOString(), 'falhou:', err.message)
+      return { t: 'end', id: job.id, error: typeof err.code === 'string' && /^[a-z_]+$/.test(err.code) ? err.code : 'engine_failed', detail: String(err.message).slice(0, 900) }
+    }
+  }
+
   const open = () => {
-    const jobs = new Map()
-    const socket = new WebSocket(`${conn.url.replace(/^http/, 'ws')}/ws/machine`, { headers: { authorization: `Bearer ${conn.token}` } })
-    const send = (ev) => socket.readyState === 1 && socket.send(JSON.stringify(ev))
-    const hello = async () => send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, version: VERSION, problem: await claudeProblem(BIN, conn.configDir) })
+    const mine = new WebSocket(`${conn.url.replace(/^http/, 'ws')}/ws/machine`, { headers: { authorization: `Bearer ${conn.token}` } })
+    socket = mine
+    heard = Date.now()
+    beats = false
+    const hello = async () => {
+      const problem = await claudeProblem(BIN, conn.configDir)
+      if (socket === mine) send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, version: VERSION, problem })
+    }
     let timer
-    socket.onopen = () => {
-      tries = 0
-      say(new Date().toISOString(), 'ligado a', conn.url)
-      void hello()
-      timer = setInterval(hello, 5 * 60_000)
-    }
-    socket.onmessage = async (e) => {
-      const job = JSON.parse(e.data)
-      if (job.t === 'stop') return jobs.get(job.id)?.abort()
-      if (!['chat', 'work', 'proof', 'push'].includes(job.t)) return
-      const abort = new AbortController()
-      jobs.set(job.id, abort)
-      let buffer = ''
-      let flush
-      const push = () => {
-        flush = undefined
-        send({ t: 'text', id: job.id, text: buffer })
-        buffer = ''
-      }
-      try {
-        let result
-        let notes
-        if (job.t === 'work') result = await work(job, conn, abort.signal, send)
-        else if (job.t === 'proof') notes = (await proof(job, conn, abort.signal, send)).slice(0, 20).map((n) => n.slice(0, 600))
-        else if (job.t === 'push') await sendBranch(job)
-        else {
-          await runClaude({
-            bin: BIN, args: chatArgs(job.system, job.model), prompt: job.prompt, files: job.files ?? [], configDir: conn.configDir, signal: abort.signal,
-            onText: (t) => {
-              buffer += t
-              flush ??= setTimeout(push, 30)
-            },
-          })
-        }
-        clearTimeout(flush)
-        if (buffer) push()
-        send({ t: 'end', id: job.id, ...(result ? { result } : {}), ...(notes ? { notes } : {}) })
-      } catch (err) {
-        clearTimeout(flush)
-        if (!abort.signal.aborted) say(new Date().toISOString(), 'falhou:', err.message)
-        send({ t: 'end', id: job.id, error: typeof err.code === 'string' && /^[a-z_]+$/.test(err.code) ? err.code : 'engine_failed', detail: String(err.message).slice(0, 900) })
-      }
-      jobs.delete(job.id)
-    }
-    socket.onerror = () => {}
-    socket.onclose = (e) => {
+    let watch
+    let over = false
+    const lost = (code) => {
+      if (over) return
+      over = true
       clearInterval(timer)
-      for (const j of jobs.values()) j.abort()
-      if (e.code === 4401) {
+      clearInterval(watch)
+      const final = code === 4401 || code === 4409
+      for (const e of jobs.values()) {
+        if (e.kept && !final) {
+          e.claimed = false
+          orphan(e, AWAY)
+        } else {
+          e.claimed = false
+          e.abort.abort()
+          jobs.delete(e.job.id)
+        }
+      }
+      if (code === 4401) {
         // Removida na tela do nexos: esquece o token.
         say(new Date().toISOString(), 'conexão removida:', conn.name)
         const config = read()
         write({ ...config, connections: config.connections.filter((c) => c.token !== conn.token) })
         return
       }
-      if (e.code === 4409) return say('ligado em outro processo')
+      if (code === 4409) return say('ligado em outro processo')
       setTimeout(open, Math.min(1000 * 2 ** tries++, 30_000))
     }
+    mine.onopen = () => {
+      tries = 0
+      heard = Date.now()
+      say(new Date().toISOString(), 'ligado a', conn.url)
+      void hello()
+      timer = setInterval(hello, 5 * 60_000)
+      for (const e of jobs.values()) if (e.kept && !e.claimed) orphan(e, UNCLAIMED)
+    }
+    // Quando o computador dorme, ninguém avisa que a ligação morreu: o silêncio diz.
+    watch = setInterval(() => {
+      if (Date.now() - heard < SILENCE || (!beats && mine.readyState === 1)) return
+      say(new Date().toISOString(), 'sem sinal, ligando de novo a', conn.url)
+      lost(0)
+      mine.close()
+    }, 10_000)
+    mine.onmessage = (e) => {
+      heard = Date.now()
+      if (over) return
+      const job = JSON.parse(e.data)
+      if (job.t === 'beat') beats = true
+      else if (job.t === 'stop') jobs.get(job.id)?.abort.abort()
+      else if (['chat', 'work', 'proof', 'push'].includes(job.t)) void take(job)
+    }
+    mine.onerror = () => {}
+    mine.onclose = (e) => lost(e.code)
   }
   open()
 }
