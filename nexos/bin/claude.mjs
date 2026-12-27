@@ -64,13 +64,15 @@ export function claudeProblem(bin, configDir) {
 // onText: o texto aos pedaços. onTool: cada ferramenta usada (só existe no trabalho com código).
 // onImage: cada print que ele tirou, em base64.
 // files: PDF e imagens (name, mime, data em base64) que vão dentro do pedido, sem passar pelo disco.
-export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), configDir, env = {}, signal, onText, onTool, onImage }) {
+// onSession: o número da sessão, assim que o Claude o diz. Com ele dá para continuar depois de uma queda.
+export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), configDir, env = {}, signal, onText, onTool, onImage, onSession }) {
   return new Promise((ok, fail) => {
     const child = spawn(...command(bin, files.length ? [...args, '--input-format', 'stream-json'] : args), { cwd, env: { ...claudeEnv(process.env, configDir), ...env }, windowsHide: true, signal })
     let rest = ''
     let stderr = ''
     let wrote = false
     let result = null
+    let session = ''
     const line = (raw) => {
       if (!raw.startsWith('{')) return
       let ev
@@ -79,6 +81,7 @@ export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), confi
       } catch {
         return
       }
+      if (!session && typeof ev.session_id === 'string' && ev.session_id) onSession?.((session = ev.session_id))
       if (ev.type === 'stream_event' && ev.event?.delta?.type === 'text_delta') {
         wrote = true
         onText?.(ev.event.delta.text)

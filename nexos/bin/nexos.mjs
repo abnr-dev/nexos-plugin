@@ -19,7 +19,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.11.0'
+const VERSION = '0.12.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -432,7 +432,9 @@ async function browse(job, conn, signal, send) {
   let last = ''
   let shot = null
   // Só continua o que este conector começou.
-  const resume = browsed.has(job.resume) ? job.resume : null
+  let resume = browsed.has(job.resume) ? job.resume : null
+  let known = ''
+  let prompt = `${job.task}\n\nSites combinados: ${sites.join(', ')}`
   const rules = { act: job.act, sites, never: [new URL(conn.url).host] }
   // O que a trava vai barrar aparece como barrado, não como feito.
   const barred = (name, input) => {
@@ -442,17 +444,33 @@ async function browse(job, conn, signal, send) {
       return true
     }
   }
-  const { text, session } = await runClaude({
-    bin: BIN, args: browseArgs(job.model, { rules, system: RULES(job.act), resume }), cwd, configDir: conn.configDir, signal,
-    prompt: `${job.task}\n\nSites combinados: ${sites.join(', ')}`,
-    onTool: (name, input) => {
-      for (const s of barred(name, input) ? ['blocked'] : stepsOf(name, input)) if (s !== last) send({ t: 'step', id: job.id, text: (last = s) })
-    },
-    onImage: (data, mime) => { if (data.length < 700_000) shot = { data, mime } },
-  })
-  if (session) browsed.add(session)
-  return { text: text.slice(0, 20_000), session, ...(job.act && shot ? { shot } : {}) }
+  for (let tries = 0; ; tries++) {
+    try {
+      const { text, session } = await runClaude({
+        bin: BIN, args: browseArgs(job.model, { rules, system: RULES(job.act), resume }), cwd, configDir: conn.configDir, signal, prompt,
+        onSession: (s) => (known = s),
+        onTool: (name, input) => {
+          for (const s of barred(name, input) ? ['blocked'] : stepsOf(name, input)) if (s !== last) send({ t: 'step', id: job.id, text: (last = s) })
+        },
+        onImage: (data, mime) => { if (data.length < 700_000) shot = { data, mime } },
+      })
+      if (session) browsed.add(session)
+      return { text: text.slice(0, 20_000), session, ...(job.act && shot ? { shot } : {}) }
+    } catch (err) {
+      // O Chrome ou o Claude caiu no meio: continua na mesma sessão, de onde parou, em vez de devolver a falha para a pessoa.
+      // O que depende dela (liberar o Chrome, entrar no Claude, o limite de uso) não adianta repetir.
+      if (signal.aborted || tries >= 2 || !known || NO_RETRY.includes(err.code)) throw err
+      say(new Date().toISOString(), 'o Chrome parou no meio, continuando:', String(err.message).slice(0, 200))
+      browsed.add(known)
+      resume = known
+      known = ''
+      send({ t: 'step', id: job.id, text: (last = 'retry') })
+      if (tries === 0) prompt = `A sessão caiu no meio desta tarefa. Comece por tabs_context_mcp, confira nas abas e no site o que já ficou feito e continue de onde parou, sem repetir o que já está feito.\n\n${prompt}`
+      await sleep(5000, undefined, { signal })
+    }
+  }
 }
+const NO_RETRY = ['chrome_not_allowed', 'claude_missing', 'engine_login', 'engine_limit']
 
 // A versão nova baixa sem atrapalhar ninguém, e a troca espera: só acontece quando não há resposta, card nem prova em andamento.
 const RETRY = 30 * 60_000
@@ -498,8 +516,8 @@ async function update(version, tell) {
   }
 }
 
-// Uma ligação com um nexos. O trabalho de um card não depende dela: se cair (o nexos reiniciou, a internet oscilou), o Claude
-// segue, e o que ele fez espera aqui até o nexos pedir de novo com o mesmo id.
+// Uma ligação com um nexos. O trabalho de um card e a tarefa no Chrome não dependem dela: se cair (o nexos reiniciou, a internet
+// oscilou), o Claude segue, e o que ele fez espera aqui até o nexos pedir de novo com o mesmo id.
 const AWAY = 20 * 60_000 // sem o nexos por mais que isto, o trabalho para
 const UNCLAIMED = 90_000 // o nexos voltou e não quis mais este trabalho
 const DONE_KEPT = 30 * 60_000
@@ -536,9 +554,11 @@ function keep(conn) {
   async function take(job) {
     const known = jobs.get(job.id)
     if (known) return claim(known, job)
-    const entry = { job, abort: new AbortController(), kept: job.t === 'work' || job.t === 'proof', claimed: true, missed: [], end: null, alone: undefined }
+    // O nexos acha que esta tarefa já estava andando aqui, mas este conector reiniciou: começar de novo poderia fazer duas vezes.
+    if (job.again) return send({ t: 'end', id: job.id, error: 'browse_lost' })
+    const entry = { job, abort: new AbortController(), kept: job.t === 'work' || job.t === 'proof' || job.t === 'browse', claimed: true, missed: [], end: null, alone: undefined }
     // Dois trabalhos na mesma cópia se atropelam: o que ficou para trás sai antes.
-    const same = entry.kept ? [...jobs.values()].filter((e) => e.kept && !e.end && e.job.branch === job.branch && e.job.repo?.id === job.repo?.id && e.job.project === job.project) : []
+    const same = entry.kept && job.t !== 'browse' ? [...jobs.values()].filter((e) => e.kept && e.job.t !== 'browse' && !e.end && e.job.branch === job.branch && e.job.repo?.id === job.repo?.id && e.job.project === job.project) : []
     jobs.set(job.id, entry)
     entry.finished = (async () => {
       for (const e of same) e.abort.abort()
@@ -548,7 +568,7 @@ function keep(conn) {
       entry.end = end
       tell(entry, end)
       // A prova sempre recomeça: o nexos limpa os prints quando pede de novo.
-      if (job.t === 'work' && !entry.abort.signal.aborted) setTimeout(() => jobs.delete(job.id), DONE_KEPT).unref()
+      if ((job.t === 'work' || job.t === 'browse') && !entry.abort.signal.aborted) setTimeout(() => jobs.delete(job.id), DONE_KEPT).unref()
       else jobs.delete(job.id)
     })()
   }
