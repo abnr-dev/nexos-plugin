@@ -1,6 +1,7 @@
 // Roda o Claude Code desta máquina. O mesmo arquivo serve ao conector (plugin) e ao servidor do nexos.
 import { execFile, spawn } from 'node:child_process'
 import { tmpdir } from 'node:os'
+import { fileURLToPath } from 'node:url'
 
 export class ClaudeError extends Error {
   constructor(code, detail = '') {
@@ -28,6 +29,17 @@ export const workArgs = (model, readOnly, folders = [], checks = []) => [
   ...['git status', 'git diff', 'git log', 'git show', 'ls', 'file', ...CHECKS, ...extra(checks)].map((c) => `Bash(${c}:*)`),
 ]
 
+// No Chrome da pessoa: só as ferramentas do navegador, e cada passo passa antes por guarda.mjs. A sessão fica guardada para dar
+// para continuar na mesma aba depois que a pessoa entrar numa conta ou confirmar algo.
+const CHROME = 'mcp__claude-in-chrome'
+export function browseArgs(model, { rules, system, resume }) {
+  const guard = [process.execPath, fileURLToPath(new URL('guarda.mjs', import.meta.url))].map((p) => `"${p.replaceAll('\\', '/')}"`).join(' ')
+  const settings = { hooks: { PreToolUse: [{ matcher: `${CHROME}__.*`, hooks: [{ type: 'command', command: `${guard} ${Buffer.from(JSON.stringify(rules)).toString('base64url')}`, timeout: 20 }] }] } }
+  const never = ['javascript_tool', 'file_upload', 'upload_image', 'gif_creator', 'read_console_messages', 'read_network_requests', 'switch_browser', 'resize_window', ...(rules.act ? [] : ['form_input'])]
+  return [...base(model).filter((a) => a !== '--no-session-persistence'), ...(resume ? ['--resume', resume] : []), '--chrome', '--setting-sources', '', '--disable-slash-commands', '--tools', '', '--permission-mode', 'dontAsk',
+    '--allowedTools', CHROME, '--disallowedTools', never.map((t) => `${CHROME}__${t}`).join(','), '--settings', JSON.stringify(settings), '--system-prompt', system]
+}
+
 // O ambiente sem os segredos do nexos e sem as marcas de outra sessão do Claude Code que tenha aberto este processo.
 export function claudeEnv(env, configDir) {
   const keep = /^CLAUDE_(CONFIG_DIR|CODE_(OAUTH_TOKEN|USE_|GIT_BASH_PATH))/
@@ -50,8 +62,9 @@ export function claudeProblem(bin, configDir) {
 }
 
 // onText: o texto aos pedaços. onTool: cada ferramenta usada (só existe no trabalho com código).
+// onImage: cada print que ele tirou, em base64.
 // files: PDF e imagens (name, mime, data em base64) que vão dentro do pedido, sem passar pelo disco.
-export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), configDir, env = {}, signal, onText, onTool }) {
+export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), configDir, env = {}, signal, onText, onTool, onImage }) {
   return new Promise((ok, fail) => {
     const child = spawn(...command(bin, files.length ? [...args, '--input-format', 'stream-json'] : args), { cwd, env: { ...claudeEnv(process.env, configDir), ...env }, windowsHide: true, signal })
     let rest = ''
@@ -71,6 +84,8 @@ export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), confi
         onText?.(ev.event.delta.text)
       } else if (ev.type === 'assistant') {
         for (const part of ev.message?.content ?? []) if (part.type === 'tool_use') onTool?.(part.name, part.input ?? {})
+      } else if (ev.type === 'user' && onImage) {
+        for (const part of Array.isArray(ev.message?.content) ? ev.message.content : []) for (const c of Array.isArray(part.content) ? part.content : []) if (c.type === 'image' && c.source?.data) onImage(c.source.data, c.source.media_type)
       } else if (ev.type === 'result') result = ev
     }
     child.stdout.setEncoding('utf8').on('data', (chunk) => {
@@ -86,7 +101,7 @@ export function runClaude({ bin, args, prompt, files = [], cwd = tmpdir(), confi
       line(rest)
       if (code !== 0 || !result || result.is_error) return fail(failure(result?.result || stderr || `saiu com código ${code}`))
       if (!wrote && result.result) onText?.(result.result)
-      ok({ text: result.result ?? '', costUsd: result.total_cost_usd ?? 0 })
+      ok({ text: result.result ?? '', session: result.session_id ?? '', costUsd: result.total_cost_usd ?? 0 })
     })
     child.stdin.on('error', () => {})
     if (!files.length) return child.stdin.end(prompt)

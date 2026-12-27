@@ -24,3 +24,11 @@ O token da conexão fica em `~/.nexos/config.json`.
 (`npm test`, `npm run typecheck`, `lint` e `build`, `npx tsc`, `tsx --test`, `vitest run`, `jest`, `eslint` e `node --test`; com pnpm e
 yarn também). O time pode liberar outros comandos do `package.json` nos ajustes do projeto, menos os que têm deploy, publish ou
 release no nome. O `npx` nunca baixa nada: só usa o que o projeto já instalou.
+
+**Os prints de um card.** A cópia não tem o banco nem as chaves do projeto. Quando a parte que mudou não aparece por isso, o Claude
+monta a tela com dados de exemplo só para os prints. Isso é desfeito em seguida e nunca entra no commit.
+
+**O Google Chrome deste computador.** Desligado até você rodar `/nexos:chrome`. Precisa da extensão do Claude
+(https://claude.com/chrome) com a mesma conta do Claude Code. Só você pode pedir, até escolher outras pessoas em **Agentes e IAs**.
+Ler páginas é direto. Clicar e preencher espera a confirmação de quem pediu. Cada passo é conferido antes por `guarda.mjs`: só os
+sites do pedido, nunca o próprio nexos. Para desligar: `/nexos:chrome desligar`.

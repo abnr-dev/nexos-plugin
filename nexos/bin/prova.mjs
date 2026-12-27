@@ -13,7 +13,13 @@ const run = promisify(execFile)
 const wait = (ms) => new Promise((r) => setTimeout(r, ms))
 const win = process.platform === 'win32'
 // O motivo de não haver prova. Nunca derruba o card.
-export class NoProof extends Error {}
+// scene: arrumar o projeto por um momento pode resolver (faltam dados ou configuração nesta cópia).
+export class NoProof extends Error {
+  constructor(text, scene = false) {
+    super(text)
+    this.scene = scene
+  }
+}
 
 const LOCKS = [['package-lock.json', 'npm', 'npm ci --ignore-scripts --no-audit --no-fund'], ['pnpm-lock.yaml', 'pnpm', 'pnpm install --frozen-lockfile --ignore-scripts'], ['yarn.lock', 'yarn', 'yarn install --frozen-lockfile --ignore-scripts']]
 const readPackage = (tree) => {
@@ -103,12 +109,12 @@ async function open(tree, wanted, signal, step) {
   try {
     for (const end = Date.now() + 90_000; Date.now() < end; await wait(400)) {
       signal.throwIfAborted()
-      if (child.exitCode !== null) throw new NoProof(`o projeto fechou ao abrir: ${out.trim().split('\n').slice(-4).join(' ').slice(0, 400)}`)
+      if (child.exitCode !== null) throw new NoProof(`o projeto fechou ao abrir: ${out.trim().split('\n').slice(-4).join(' ').slice(0, 400)}`, true)
       const said = /https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1?\]):(\d+)/.exec(out.replace(/\x1b\[[\d;]*m/g, ''))
       const url = said ? `http://localhost:${said[1]}` : `http://localhost:${port}`
       if (await answers(url)) return { url, close: () => kill(child) }
     }
-    throw new NoProof('o projeto não abriu em um minuto e meio')
+    throw new NoProof('o projeto não abriu em um minuto e meio', true)
   } catch (err) {
     await kill(child)
     throw err
@@ -310,7 +316,7 @@ async function whole(tab, size) {
   return { x: 0, y: 0, width: size.width, height: Math.min(height, size.height * 5) }
 }
 
-// Devolve os arquivos em `out` e o que houver a observar. Lança NoProof quando não dá para provar nada.
+// Devolve os arquivos em `out`, o que houver a observar e as telas que não deu para mostrar (erro, ou a parte pedida não está lá). Lança NoProof quando não dá para provar nada.
 export async function prove({ tree, script, pages, out, signal, step }) {
   await prepare(tree, signal, step)
   const site = await open(tree, script, signal, step)
@@ -321,6 +327,7 @@ export async function prove({ tree, script, pages, out, signal, step }) {
     mkdirSync(out, { recursive: true })
     const files = []
     const notes = []
+    const missing = new Set()
     const tab = await chrome.tab()
     // Com o movimento do site, mesmo que este computador peça menos.
     const motion = (value) => tab.call('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value }] })
@@ -334,8 +341,10 @@ export async function prove({ tree, script, pages, out, signal, step }) {
         } catch (err) {
           if (!(err instanceof NoProof)) throw err
           notes.push(`${page}: ${err.message}`)
+          missing.add(page)
           break
         }
+        if (status >= 400) missing.add(page)
         if (status >= 400 && size === SIZES[0]) notes.push(`${page} respondeu com erro ${status}`)
         const print = (data, name, label, height = size.height) => {
           const path = join(out, `${i + 1}-${size.name}${name}.png`)
@@ -345,6 +354,7 @@ export async function prove({ tree, script, pages, out, signal, step }) {
         }
         const part = page.includes('#')
         const found = await reach(tab, page)
+        if (!found) missing.add(page)
         if (!found && size === SIZES[0]) notes.push(`${page}: não achei essa parte na tela, o print é da página`)
         const clip = part && found ? null : await whole(tab, size)
         const first = await shoot(tab, clip)
@@ -369,7 +379,7 @@ export async function prove({ tree, script, pages, out, signal, step }) {
         }
       }
     }
-    if (!files.length) throw new NoProof(notes.join('; '))
+    if (!files.length) throw new NoProof(notes.join('; '), true)
     // O vídeo é da primeira tela que abriu.
     const first = files[0].page
     try {
@@ -386,7 +396,7 @@ export async function prove({ tree, script, pages, out, signal, step }) {
       signal.throwIfAborted()
       notes.push(`o vídeo não foi gravado: ${err.message.slice(0, 200)}`)
     }
-    return { files, notes }
+    return { files, notes, missing: [...missing] }
   } finally {
     await Promise.all([chrome?.close(), site.close()])
   }
