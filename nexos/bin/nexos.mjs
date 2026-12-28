@@ -21,7 +21,7 @@ const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const HERMES = process.env.NEXOS_HERMES_BIN || 'hermes'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.15.0'
+const VERSION = '0.15.1'
 const run = promisify(execFile)
 
 const read = () => {
@@ -85,7 +85,8 @@ function copyBin() {
   const from = dirname(fileURLToPath(import.meta.url))
   if (resolve(from) === resolve(COPY)) return
   mkdirSync(COPY, { recursive: true, mode: 0o700 })
-  for (const f of ['nexos.mjs', 'atualiza.mjs', 'claude.mjs', 'guarda.mjs', 'prova.mjs']) copyFileSync(join(from, f), join(COPY, f))
+  // Todos os arquivos do conector, e não uma lista: um arquivo novo que ficasse de fora deixaria a cópia sem abrir.
+  for (const f of readdirSync(from).filter((n) => n.endsWith('.mjs'))) copyFileSync(join(from, f), join(COPY, f))
 }
 const unitText = () => `[Unit]\nDescription=Conector do nexos\nAfter=network-online.target\n\n[Service]\nExecStart="${process.execPath}" "${join(COPY, 'nexos.mjs')}" ligar\nEnvironment="PATH=${process.env.PATH}"\nEnvironment="NEXOS_HOME=${HOME}"\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n`
 
