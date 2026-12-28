@@ -23,10 +23,11 @@ export const chatArgs = (system, model) => [...base(model), '--safe-mode', '--to
 const CHECKS = ['npm test', ...['test', 'typecheck', 'lint', 'build'].map((s) => `npm run ${s}`)].flatMap((c) => [c, c.replace('npm', 'pnpm'), c.replace('npm', 'yarn')])
   .concat('npx tsc', 'npx tsx --test', 'npx vitest run', 'npx jest', 'npx eslint', 'node --test')
 const extra = (checks) => checks.filter((s) => /^(?!.*(?:deploy|publish|release))[\w:.-]{1,60}$/i.test(s)).map((s) => `npm run ${s}`)
-export const workArgs = (model, readOnly, folders = [], checks = []) => [
+// qa: quem valida pode testar o sistema no navegador, pelo comando nexos-qa.
+export const workArgs = (model, readOnly, folders = [], checks = [], qa = false) => [
   ...base(model), ...folders.flatMap((f) => ['--add-dir', f]), '--permission-mode', readOnly ? 'default' : 'acceptEdits', '--setting-sources', 'project',
   '--tools', `Read,${readOnly ? '' : 'Edit,Write,'}Glob,Grep,Bash,TodoWrite`, '--allowedTools', 'Read', ...(readOnly ? [] : ['Edit', 'Write']), 'Glob', 'Grep', 'TodoWrite',
-  ...['git status', 'git diff', 'git log', 'git show', 'ls', 'file', ...CHECKS, ...extra(checks)].map((c) => `Bash(${c}:*)`),
+  ...['git status', 'git diff', 'git log', 'git show', 'ls', 'file', ...CHECKS, ...extra(checks), ...(qa ? ['nexos-qa'] : [])].map((c) => `Bash(${c}:*)`),
 ]
 
 // No Chrome da pessoa: só as ferramentas do navegador, e cada passo passa antes por guarda.mjs. A sessão fica guardada para dar

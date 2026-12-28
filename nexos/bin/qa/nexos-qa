@@ -1,0 +1,11 @@
+#!/usr/bin/env node
+// O comando que quem valida usa para testar o sistema no navegador. Só repassa o pedido para o nexos deste computador, que é quem
+// tem o navegador aberto no sistema local; daqui não sai para nenhum outro endereço.
+const [act, ...args] = process.argv.slice(2)
+const to = process.env.NEXOS_QA
+if (!to || !act) {
+  console.log('Uso: nexos-qa abrir /caminho | ler | clicar "texto" | escrever "campo" "valor" | tecla Enter | print | celular | computador')
+  process.exit(to ? 0 : 1)
+}
+fetch(to, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ act, args }), signal: AbortSignal.timeout(90000) })
+  .then(async (r) => { console.log(await r.text()); process.exit(r.ok ? 0 : 1) }, (e) => { console.log(`O navegador de teste não respondeu: ${e.message}`); process.exit(1) })

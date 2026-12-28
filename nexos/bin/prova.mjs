@@ -1,6 +1,7 @@
 // A prova de um card: abre o projeto na cópia dele, tira prints e grava um vídeo com o Chrome ou o Edge deste computador.
 // Sem dependências: fala com o navegador pelo protocolo de depuração dele. Só visita o endereço local do próprio projeto.
 import { execFile, spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { createServer as openPort } from 'node:net'
@@ -317,6 +318,116 @@ async function whole(tab, size) {
 }
 
 // Devolve os arquivos em `out`, o que houver a observar e as telas que não deu para mostrar (erro, ou a parte pedida não está lá). Lança NoProof quando não dá para provar nada.
+// Quem valida testa o sistema como uma pessoa: o projeto sobe aqui, num navegador sem janela e sem as contas de ninguém, e o Claude
+// manda abrir, clicar, escrever e tirar print pelo comando nexos-qa. Só anda dentro do sistema local: página de fora não abre.
+export async function qaSession({ tree, script, out, signal, step }) {
+  const site = await open(tree, script, signal, step)
+  let chrome, server
+  const close = async () => { server?.closeAllConnections(); server?.close(); await chrome?.close(); await site.close() }
+  try {
+    chrome = await browser(signal)
+    const tab = await chrome.tab()
+    mkdirSync(out, { recursive: true })
+    const local = (url) => { try { return /^(about|data|blob):/.test(url) || ['localhost', '127.0.0.1', '[::1]'].includes(new URL(url).hostname) } catch { return false } }
+    await tab.call('Fetch.enable', { patterns: [{ urlPattern: '*', resourceType: 'Document' }] })
+    tab.on('Fetch.requestPaused', (p) => void tab.call(local(p.request.url) ? 'Fetch.continueRequest' : 'Fetch.failRequest', local(p.request.url) ? { requestId: p.requestId } : { requestId: p.requestId, errorReason: 'BlockedByClient' }).catch(() => {}))
+    let size = SIZES[0]
+    let shots = 0
+    const settle = async () => { await wait(900); for (const end = Date.now() + 8000; Date.now() < end && (await tab.js('document.readyState').catch(() => '')) !== 'complete'; await wait(150)); }
+    // O que uma pessoa veria: o texto da tela, e o que dá para clicar e preencher.
+    const view = () => tab.js(`(() => {
+      const seen = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' }
+      const name = (e) => (e.getAttribute('aria-label') || e.innerText || e.value || e.title || e.getAttribute('placeholder') || e.name || '').replace(/\\s+/g, ' ').trim().slice(0, 80)
+      const uniq = (l) => [...new Set(l.filter(Boolean))].slice(0, 60)
+      const clicks = uniq([...document.querySelectorAll('button, a[href], [role=button], [role=tab], [role=menuitem], [role=switch], input[type=submit], input[type=button], input[type=checkbox], input[type=radio], summary')].filter(seen).map(name))
+      const label = (e) => (e.labels && e.labels[0] ? e.labels[0].innerText : e.getAttribute('aria-label') || e.getAttribute('placeholder') || e.name || e.id || '').replace(/\\s+/g, ' ').trim().slice(0, 80)
+      const fields = uniq([...document.querySelectorAll('input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=checkbox]):not([type=radio]), textarea, select, [contenteditable=true]')].filter(seen).map((e) => label(e) + (e.value ? ' = ' + String(e.value).slice(0, 60) : '')))
+      return ['Endereço: ' + location.pathname + location.search + location.hash, 'Título: ' + document.title, '', (document.body.innerText || '').replace(/\\n{3,}/g, '\\n\\n').slice(0, 6000), '', 'Dá para clicar em: ' + (clicks.join(' | ') || 'nada'), 'Campos: ' + (fields.join(' | ') || 'nenhum')].join('\\n')
+    })()`)
+    const find = (kind, text) => tab.js(`(() => {
+      const want = ${JSON.stringify(String(text))}.replace(/\\s+/g, ' ').trim().toLowerCase()
+      const seen = (e) => { const r = e.getBoundingClientRect(); const s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none' }
+      const norm = (s) => String(s || '').replace(/\\s+/g, ' ').trim().toLowerCase()
+      const all = [...document.querySelectorAll(${kind === 'field' ? `'input:not([type=hidden]), textarea, select, [contenteditable=true]'` : `'button, a[href], [role=button], [role=tab], [role=menuitem], [role=switch], input[type=submit], input[type=button], input[type=checkbox], input[type=radio], summary, label, [onclick]'`})].filter(seen)
+      const names = (e) => [e.getAttribute('aria-label'), e.innerText, e.value, e.title, e.getAttribute('placeholder'), e.name, e.id, e.labels && e.labels[0] && e.labels[0].innerText].map(norm).filter(Boolean)
+      const el = all.find((e) => names(e).includes(want)) || all.find((e) => names(e).some((n) => n.includes(want)))
+      if (!el) return null
+      el.scrollIntoView({ block: 'center' })
+      const r = el.getBoundingClientRect()
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 }
+    })()`)
+    const mouse = async ({ x, y }) => {
+      for (const type of ['mouseMoved', 'mousePressed', 'mouseReleased']) await tab.call('Input.dispatchMouseEvent', { type, x, y, button: type === 'mouseMoved' ? 'none' : 'left', clickCount: type === 'mouseMoved' ? 0 : 1 })
+    }
+    const acts = {
+      abrir: async ([path = '/']) => {
+        if (!/^\/(?!\/)/.test(path)) return 'Só caminhos do próprio sistema, como /pedidos. Endereço de fora não abre aqui.'
+        const status = await visit(tab, site.url + path, size)
+        return `${status >= 400 ? `A página respondeu com erro ${status}.\n` : ''}${await view()}`
+      },
+      ler: () => view(),
+      clicar: async ([text = '']) => {
+        const at = await find('click', text)
+        if (!at) return `Não achei nada para clicar com o texto "${text}".\n\n${await view()}`
+        await mouse(at)
+        await settle()
+        return view()
+      },
+      escrever: async ([field = '', value = '']) => {
+        const at = await find('field', field)
+        if (!at) return `Não achei o campo "${field}".\n\n${await view()}`
+        await mouse(at)
+        await tab.js(`(() => { const e = document.activeElement; if (e && 'select' in e) e.select(); else if (e && e.isContentEditable) document.execCommand('selectAll'); return 1 })()`)
+        await tab.call('Input.insertText', { text: String(value).slice(0, 4000) })
+        return `Escrito em "${field}".`
+      },
+      tecla: async ([key = 'Enter']) => {
+        const k = { Enter: ['Enter', 13, '\r'], Tab: ['Tab', 9, ''], Escape: ['Escape', 27, ''] }[key]
+        if (!k) return 'Teclas aceitas: Enter, Tab, Escape.'
+        for (const type of ['keyDown', 'keyUp']) await tab.call('Input.dispatchKeyEvent', { type, key: k[0], code: k[0], windowsVirtualKeyCode: k[1], ...(type === 'keyDown' && k[2] ? { text: k[2] } : {}) })
+        await settle()
+        return view()
+      },
+      print: async () => {
+        const { data } = await tab.call('Page.captureScreenshot', { format: 'png' })
+        const path = join(out, `teste-${++shots}.png`)
+        writeFileSync(path, Buffer.from(data, 'base64'))
+        return `Print guardado. Abra com a ferramenta Read: ${path}`
+      },
+      celular: async () => { size = SIZES[1]; await tab.call('Emulation.setDeviceMetricsOverride', { width: size.width, height: size.height, deviceScaleFactor: 1, mobile: true }); return 'Agora no tamanho de celular (390 px).' },
+      computador: async () => { size = SIZES[0]; await tab.call('Emulation.setDeviceMetricsOverride', { width: size.width, height: size.height, deviceScaleFactor: 1, mobile: false }); return 'Agora no tamanho de computador (1280 px).' },
+    }
+    const token = randomBytes(18).toString('hex')
+    // Um pedido por vez: o navegador é um só.
+    let line = Promise.resolve()
+    server = createServer((req, res) => {
+      let body = ''
+      req.on('data', (d) => (body.length < 20_000 ? (body += d) : req.destroy()))
+      req.on('end', () => {
+        if (req.method !== 'POST' || req.url !== `/${token}`) return void res.writeHead(404).end()
+        line = line.then(async () => {
+          try {
+            const { act, args } = JSON.parse(body)
+            const run = Object.hasOwn(acts, act) ? acts[act] : null
+            if (!run) return void res.writeHead(400).end(`Não conheço "${act}". Use: abrir, ler, clicar, escrever, tecla, print, celular, computador.`)
+            const text = await run(Array.isArray(args) ? args.map(String) : [])
+            if (shots <= 30) step(`Testando no navegador: ${act} ${(args ?? []).join(' ').slice(0, 80)}`)
+            res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8' }).end(String(text).slice(0, 12_000))
+          } catch (err) {
+            res.writeHead(500).end(`Não deu: ${err instanceof Error ? err.message : err}`)
+          }
+        })
+      })
+    })
+    const port = await freePort()
+    await new Promise((r) => server.listen(port, '127.0.0.1', r))
+    return { url: site.url, env: { NEXOS_QA: `http://127.0.0.1:${port}/${token}` }, close }
+  } catch (err) {
+    await close()
+    throw err
+  }
+}
+
 export async function prove({ tree, script, pages, out, signal, step }) {
   await prepare(tree, signal, step)
   const site = await open(tree, script, signal, step)

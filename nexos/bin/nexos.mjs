@@ -3,14 +3,14 @@
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { fetchNew, newer } from './atualiza.mjs'
 import { browseArgs, chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
 import { refuse, stepsOf } from './guarda.mjs'
-import { NoProof, npmEnv, prepare, prove } from './prova.mjs'
+import { NoProof, npmEnv, prepare, prove, qaSession } from './prova.mjs'
 
 const HOME = process.env.NEXOS_HOME ?? join(homedir(), '.nexos')
 const CONFIG = join(HOME, 'config.json')
@@ -19,7 +19,7 @@ const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.12.0'
+const VERSION = '0.13.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -234,6 +234,7 @@ function checkBranch(job) {
 }
 
 // Os prints ficam fora da cópia do repositório, para nunca entrarem num commit.
+const qaDir = (job) => join(HOME, 'testes', basename(job.repo ? treeOf(job) : `${job.project}-${basename(job.branch)}`))
 const proofDir = (job) => join(HOME, 'provas', basename(job.repo ? treeOf(job) : `${job.project}-${basename(job.branch)}`))
 
 // O nexos pode estar reiniciando bem na hora de baixar ou enviar um arquivo: insiste por um minuto antes de desistir.
@@ -396,12 +397,27 @@ async function work(job, conn, signal, send) {
   const extras = attachedDir(job)
   const attached = await download(job, extras, conn, signal)
   if (attached.length) step(attached.length === 1 ? 'Abrindo 1 anexo' : `Abrindo ${attached.length} anexos`)
+  // Quem valida pode testar o sistema como uma pessoa. Se o projeto não abre aqui, a validação segue só com o código e os prints.
+  let qa = null
+  let qaNote = ''
+  if (job.qa && job.readOnly) {
+    try {
+      qa = await qaSession({ tree, script: job.script, out: qaDir(job), signal, step })
+      qaNote = `\n\n## Teste no navegador\n\nO sistema está aberto neste computador, com dados de exemplo ou vazio, e você pode usar como uma pessoa usaria. Teste o que o pedido muda antes de dar o resultado: abra a tela, clique, preencha e veja se acontece o que deveria. Os comandos, no terminal:\n\n- \`nexos-qa abrir /caminho\`: abre uma tela e mostra o texto dela, o que dá para clicar e os campos.\n- \`nexos-qa clicar "texto do botão ou link"\`\n- \`nexos-qa escrever "nome do campo" "valor"\` e \`nexos-qa tecla Enter\`\n- \`nexos-qa ler\`: a tela de agora.\n- \`nexos-qa print\`: guarda um print e diz o caminho para abrir com Read.\n- \`nexos-qa celular\` e \`nexos-qa computador\`: muda o tamanho da tela.\n\nSó o sistema local abre; página de fora não. Se a tela pede uma entrada que você não tem, ou depende de dado que esta cópia não tem, diga isso no texto em vez de dar como não conferido o que deu para testar.`
+    } catch (err) {
+      if (!(err instanceof NoProof)) throw err
+      qaNote = `\n\n## Teste no navegador\n\nNão deu para abrir o sistema neste computador (${err.message}). Confira pelo código, pelos testes e pelos prints.`
+    }
+  }
+  const path = qa ? { [Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH']: `${fileURLToPath(new URL('qa', import.meta.url))}${delimiter}${process.env.PATH ?? process.env.Path ?? ''}` } : {}
   const { text } = await runClaude({
-    bin: BIN, args: workArgs(job.model, job.readOnly, [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : [])], job.checks), cwd: tree, env: npmEnv(tree), configDir: conn.configDir, signal,
-    prompt: seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached)}` : `${job.prompt}${opened(attached)}`,
+    bin: BIN, args: workArgs(job.model, job.readOnly, [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : []), ...(qa ? [qaDir(job)] : [])], job.checks, !!qa), cwd: tree, env: { ...npmEnv(tree), ...(qa?.env ?? {}), ...path }, configDir: conn.configDir, signal,
+    prompt: (seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached)}` : `${job.prompt}${opened(attached)}`) + qaNote,
     onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
   }).finally(async () => {
     rmSync(extras, { recursive: true, force: true })
+    await qa?.close().catch(() => {})
+    rmSync(qaDir(job), { recursive: true, force: true })
     if (!job.readOnly) return
     await git(tree, 'reset', '-q', '--hard', before)
     await git(tree, 'clean', '-fdq')
