@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { fetchNew, newer } from './atualiza.mjs'
 import { browseArgs, chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
+import { HermesError, runHermes } from './hermes.mjs'
 import { refuse, stepsOf } from './guarda.mjs'
 import { NoProof, npmEnv, prepare, prove, qaSession } from './prova.mjs'
 
@@ -18,8 +19,9 @@ const PID = join(HOME, 'ligado.pid')
 const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
+const HERMES = process.env.NEXOS_HERMES_BIN || 'hermes'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.14.0'
+const VERSION = '0.15.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -150,6 +152,7 @@ function status() {
   if (!config.connections.length) say('Nenhuma conexão. No nexos, abra "Agentes e IAs" e clique em Conectar Claude.')
   say(`GitHub: ${config.github ? 'liberado' : 'não liberado (nexos.mjs github ligar)'}`)
   say(`Chrome: ${config.chrome ? 'liberado' : 'não liberado (nexos.mjs chrome ligar)'}`)
+  say(`Hermes: ${config.hermes === 'all' ? 'liberado, sem confirmação' : config.hermes ? 'liberado' : 'não liberado (nexos.mjs hermes ligar)'}`)
   for (const [key, dir] of Object.entries(config.projects)) say(`- projeto ${key}: ${dir}`)
 }
 
@@ -606,6 +609,14 @@ function keep(conn) {
       else if (job.t === 'proof') notes = (await proof(job, conn, abort.signal, send)).slice(0, 20).map((n) => n.slice(0, 600))
       else if (job.t === 'push') await sendBranch(job)
       else if (job.t === 'browse') page = await browse(job, conn, abort.signal, send)
+      else if (job.t === 'hermes') {
+        // O Hermes age sozinho nesta máquina: só roda se o dono ligou aqui, e com o alcance que ele escolheu.
+        const mode = read().hermes
+        if (!mode) throw new HermesError('hermes_not_allowed', 'Hermes não liberado neste computador')
+        const cwd = join(HOME, 'hermes')
+        mkdirSync(cwd, { recursive: true })
+        await runHermes({ bin: HERMES, system: job.system, prompt: job.prompt, files: job.files ?? [], cwd, all: mode === 'all', signal: abort.signal, onText: (t) => { buffer += t; flush ??= setTimeout(push, 30) } })
+      }
       else {
         await runClaude({
           bin: BIN, args: chatArgs(job.system, job.model), prompt: job.prompt, files: job.files ?? [], configDir: conn.configDir, signal: abort.signal,
@@ -632,7 +643,7 @@ function keep(conn) {
     beats = false
     hello = async () => {
       const problem = await claudeProblem(BIN, conn.configDir)
-      if (socket === mine) send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, chrome: !!read().chrome, version: VERSION, updateFailed: failed, problem })
+      if (socket === mine) send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, chrome: !!read().chrome, hermes: !!read().hermes, version: VERSION, updateFailed: failed, problem })
     }
     let timer
     let watch
@@ -728,6 +739,12 @@ const commands = {
     write({ ...read(), github: args[0] === 'ligar' })
     if (stop()) start()
     say(args[0] === 'ligar' ? 'Pronto: este computador pode baixar os repositórios do GitHub escolhidos no nexos e trabalhar neles.' : 'Este computador não baixa mais repositórios do GitHub.')
+  },
+  hermes: () => {
+    if (!['ligar', 'desligar'].includes(args[0]) || (args[1] && args[1] !== 'tudo')) throw new Error('Uso: nexos.mjs hermes ligar [tudo]|desligar')
+    write({ ...read(), hermes: args[0] === 'ligar' ? (args[1] === 'tudo' ? 'all' : 'on') : false })
+    if (stop()) start()
+    say(args[0] !== 'ligar' ? 'Os agentes do nexos não usam mais o Hermes deste computador.' : args[1] === 'tudo' ? 'Pronto: os agentes do nexos que você criar com o Hermes deste computador agem por ele sem pedir confirmação, inclusive em comandos perigosos. Quem conversa com esses agentes comanda este computador: escolha bem com quem dividir cada um.' : 'Pronto: os agentes do nexos que você criar com o Hermes deste computador agem por ele. Comando perigoso o Hermes recusa, porque não há ninguém no terminal para confirmar; para liberar também esses: nexos.mjs hermes ligar tudo.')
   },
   chrome: () => {
     if (!['ligar', 'desligar'].includes(args[0])) throw new Error('Uso: nexos.mjs chrome ligar|desligar')
