@@ -24,7 +24,12 @@ const CHECKS = ['npm test', ...['test', 'typecheck', 'lint', 'build'].map((s) =>
   .concat('npx tsc', 'npx tsx --test', 'npx vitest run', 'npx jest', 'npx eslint', 'node --test')
 const extra = (checks) => checks.filter((s) => /^(?!.*(?:deploy|publish|release))[\w:.-]{1,60}$/i.test(s)).map((s) => `npm run ${s}`)
 // qa: quem valida pode testar o sistema no navegador, pelo comando nexos-qa.
-export const workArgs = (model, readOnly, folders = [], checks = [], qa = false) => [
+// all: o dono deste computador liberou todos os comandos para quem desenvolve no projeto. Só vale na etapa que edita; enviar e publicar seguem recusados.
+const NEVER = ['git push', 'npm publish', 'pnpm publish', 'yarn publish', 'yarn npm publish', 'gh'].map((c) => `Bash(${c}:*)`)
+export const workArgs = (model, readOnly, folders = [], checks = [], qa = false, all = false) => all && !readOnly ? [
+  ...base(model), ...folders.flatMap((f) => ['--add-dir', f]), '--permission-mode', 'acceptEdits', '--setting-sources', 'project',
+  '--tools', 'Read,Edit,Write,Glob,Grep,Bash,TodoWrite', '--allowedTools', 'Read', 'Edit', 'Write', 'Glob', 'Grep', 'TodoWrite', 'Bash', '--disallowedTools', ...NEVER,
+] : [
   ...base(model), ...folders.flatMap((f) => ['--add-dir', f]), '--permission-mode', readOnly ? 'default' : 'acceptEdits', '--setting-sources', 'project',
   '--tools', `Read,${readOnly ? '' : 'Edit,Write,'}Glob,Grep,Bash,TodoWrite`, '--allowedTools', 'Read', ...(readOnly ? [] : ['Edit', 'Write']), 'Glob', 'Grep', 'TodoWrite',
   ...['git status', 'git diff', 'git log', 'git show', 'ls', 'file', ...CHECKS, ...extra(checks), ...(qa ? ['nexos-qa'] : [])].map((c) => `Bash(${c}:*)`),

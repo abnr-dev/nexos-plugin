@@ -21,7 +21,7 @@ const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const HERMES = process.env.NEXOS_HERMES_BIN || 'hermes'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.15.1'
+const VERSION = '0.16.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -170,6 +170,15 @@ async function project(key, dir) {
 }
 
 const git = (cwd, ...args) => run('git', ['-C', cwd, ...args], { maxBuffer: 32 * 1024 * 1024, windowsHide: true }).then((r) => r.stdout.trim())
+
+// Dois cards do mesmo projeto podem começar juntos: a preparação da cópia mexe no mesmo repositório, então entra em fila, um por vez.
+const lines = new Map()
+function inLine(key, fn) {
+  const next = (lines.get(key) ?? Promise.resolve()).then(fn, fn)
+  lines.set(key, next.catch(() => {}))
+  return next
+}
+const copyOf = (job) => (job.repo ? inLine(`github ${job.repo.id}`, () => githubCopy(job)) : inLine(`local ${job.project}`, () => localCopy(job)))
 
 // Um card: cópia separada do repositório (worktree), Claude com ferramentas só ali, commit local na branch. Nunca dá push
 // e nunca mexe na pasta em que a pessoa está trabalhando.
@@ -331,7 +340,7 @@ async function shown(job, conn, tree, out, signal, step) {
 async function proof(job, conn, signal, send) {
   checkBranch(job)
   const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
-  const { tree } = await (job.repo ? githubCopy(job) : localCopy(job))
+  const { tree } = await copyOf(job)
   const out = proofDir(job)
   rmSync(out, { recursive: true, force: true })
   await strike(job, tree)
@@ -385,7 +394,7 @@ async function work(job, conn, signal, send) {
   checkBranch(job)
   const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
   if (job.repo) step(`Buscando ${job.repo.name} no GitHub`)
-  const { tree, start } = await (job.repo ? githubCopy(job) : localCopy(job))
+  const { tree, start } = await copyOf(job)
   step(job.readOnly ? 'Abrindo o código' : `Cópia pronta na branch ${job.branch}`)
   const save = async () => {
     await git(tree, 'add', '-A')
@@ -415,7 +424,7 @@ async function work(job, conn, signal, send) {
   }
   const path = qa ? { [Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH']: `${fileURLToPath(new URL('qa', import.meta.url))}${delimiter}${process.env.PATH ?? process.env.Path ?? ''}` } : {}
   const { text } = await runClaude({
-    bin: BIN, args: workArgs(job.model, job.readOnly, [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : []), ...(qa ? [qaDir(job)] : [])], job.checks, !!qa), cwd: tree, env: { ...npmEnv(tree), ...(qa?.env ?? {}), ...path }, configDir: conn.configDir, signal,
+    bin: BIN, args: workArgs(job.model, job.readOnly, [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : []), ...(qa ? [qaDir(job)] : [])], job.checks, !!qa, job.all === true), cwd: tree, env: { ...npmEnv(tree), ...(qa?.env ?? {}), ...path }, configDir: conn.configDir, signal,
     prompt: (seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached)}` : `${job.prompt}${opened(attached)}`) + qaNote,
     onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
   }).finally(async () => {
