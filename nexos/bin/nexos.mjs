@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { fetchNew, newer } from './atualiza.mjs'
 import { browseArgs, chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
+import { codexArgs, codexBin, codexProblem, runCodex } from './codex.mjs'
 import { HermesError, runHermes } from './hermes.mjs'
 import { refuse, stepsOf } from './guarda.mjs'
 import { NoProof, npmEnv, prepare, prove, qaSession } from './prova.mjs'
@@ -19,9 +20,10 @@ const PID = join(HOME, 'ligado.pid')
 const RUNNING_VERSION = join(HOME, 'ligado.versao')
 const LOG = join(HOME, 'conector.log')
 const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
+const CODEX = codexBin()
 const HERMES = process.env.NEXOS_HERMES_BIN || 'hermes'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.16.0'
+const VERSION = '0.17.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -178,6 +180,16 @@ function inLine(key, fn) {
   lines.set(key, next.catch(() => {}))
   return next
 }
+// Quem escreve o código do card: o Claude Code ou, no projeto que o escolheu, o Codex CLI. Os dois contam cada passo e devolvem o texto final.
+// mode: read (análise), check (validação) ou write (desenvolvimento e cena). Um pedido com um nome que este conector não conhece não roda:
+// cair no Claude seria fazer o card com quem o projeto não escolheu.
+function code(job, conn, { mode, folders = [], qa = false, tree, step, ...opts }) {
+  const onTool = (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`)
+  if (job.coder === 'codex') return runCodex({ bin: CODEX, args: codexArgs(job.model, mode, folders), cwd: tree, onTool, ...opts })
+  if (job.coder && job.coder !== 'claude') return Promise.reject(Object.assign(new Error(`este conector não conhece ${String(job.coder).slice(0, 20)}`), { code: 'plugin_old' }))
+  return runClaude({ bin: BIN, args: workArgs(job.model, mode !== 'write', folders, job.checks ?? [], qa, job.all === true), cwd: tree, configDir: conn.configDir, onTool, ...opts })
+}
+
 const copyOf = (job) => (job.repo ? inLine(`github ${job.repo.id}`, () => githubCopy(job)) : inLine(`local ${job.project}`, () => localCopy(job)))
 
 // Um card: cópia separada do repositório (worktree), Claude com ferramentas só ali, commit local na branch. Nunca dá push
@@ -304,11 +316,7 @@ async function shown(job, conn, tree, out, signal, step) {
   // Uma segunda vez quando a primeira cena ainda não mostrou a parte.
   for (let turn = 0; turn < 2; turn++) {
     step('Montando a tela com dados de exemplo, só para os prints')
-    const { text, failed } = await runClaude({
-      bin: BIN, args: workArgs(job.model, false, [], []), cwd: tree, env: npmEnv(tree), configDir: conn.configDir, signal,
-      prompt: `${job.scene}\n\n## O que não apareceu\n\n${why}`,
-      onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
-    }).catch((err) => {
+    const { text, failed } = await code(job, conn, { mode: 'write', tree, env: npmEnv(tree), signal, step, prompt: `${job.scene}\n\n## O que não apareceu\n\n${why}` }).catch((err) => {
       // Sem a cena, os primeiros prints ainda servem.
       if (signal.aborted) throw err
       return { text: null, failed: err.message }
@@ -388,7 +396,8 @@ async function download(job, dir, conn, signal) {
   return out
 }
 
-const opened = (paths) => (paths.length ? `\n\n## Onde estão os anexos\n\nAbra com a ferramenta Read as imagens e os PDFs antes de começar. Você não consegue copiar imagens daqui para o projeto: se a mudança precisar disso, diga no resumo.\n\n${paths.join('\n')}` : '')
+// O Codex não tem a ferramenta Read: para ele, o pedido só manda abrir.
+const opened = (paths, codex) => (paths.length ? `\n\n## Onde estão os anexos\n\n${codex ? 'Abra as imagens e os PDFs' : 'Abra com a ferramenta Read as imagens e os PDFs'} antes de começar. Você não consegue copiar imagens daqui para o projeto: se a mudança precisar disso, diga no resumo.\n\n${paths.join('\n')}` : '')
 
 async function work(job, conn, signal, send) {
   checkBranch(job)
@@ -413,7 +422,9 @@ async function work(job, conn, signal, send) {
   // Quem valida pode testar o sistema como uma pessoa. Se o projeto não abre aqui, a validação segue só com o código e os prints.
   let qa = null
   let qaNote = ''
-  if (job.qa && job.readOnly) {
+  const codex = job.coder === 'codex'
+  // O teste no navegador fala com um programa deste computador, e o isolamento do Codex corta essa conversa: com ele, fica de fora.
+  if (job.qa && job.readOnly && !codex) {
     try {
       qa = await qaSession({ tree, script: job.script, out: qaDir(job), signal, step })
       qaNote = `\n\n## Teste no navegador\n\nO sistema está aberto neste computador, com dados de exemplo ou vazio, e você pode usar como uma pessoa usaria. Teste o que o pedido muda antes de dar o resultado: abra a tela, clique, preencha e veja se acontece o que deveria. Os comandos, no terminal:\n\n- \`nexos-qa abrir /caminho\`: abre uma tela e mostra o texto dela, o que dá para clicar e os campos.\n- \`nexos-qa clicar "texto do botão ou link"\`\n- \`nexos-qa escrever "nome do campo" "valor"\` e \`nexos-qa tecla Enter\`\n- \`nexos-qa ler\`: a tela de agora.\n- \`nexos-qa print\`: guarda um print e diz o caminho para abrir com Read.\n- \`nexos-qa celular\` e \`nexos-qa computador\`: muda o tamanho da tela.\n\nSó o sistema local abre; página de fora não. Se a tela pede uma entrada que você não tem, ou depende de dado que esta cópia não tem, diga isso no texto em vez de dar como não conferido o que deu para testar.`
@@ -423,10 +434,10 @@ async function work(job, conn, signal, send) {
     }
   }
   const path = qa ? { [Object.keys(process.env).find((k) => k.toLowerCase() === 'path') ?? 'PATH']: `${fileURLToPath(new URL('qa', import.meta.url))}${delimiter}${process.env.PATH ?? process.env.Path ?? ''}` } : {}
-  const { text } = await runClaude({
-    bin: BIN, args: workArgs(job.model, job.readOnly, [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : []), ...(qa ? [qaDir(job)] : [])], job.checks, !!qa, job.all === true), cwd: tree, env: { ...npmEnv(tree), ...(qa?.env ?? {}), ...path }, configDir: conn.configDir, signal,
-    prompt: (seen.length ? `${job.prompt}\n\n## Prints da mudança\n\nAbra cada um com a ferramenta Read e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached)}` : `${job.prompt}${opened(attached)}`) + qaNote,
-    onTool: (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`),
+  const { text } = await code(job, conn, {
+    // Só a validação, entre as etapas que leem, prepara as dependências: é ela que roda as checagens do projeto.
+    mode: !job.readOnly ? 'write' : job.prepare ? 'check' : 'read', folders: [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : []), ...(qa ? [qaDir(job)] : [])], qa: !!qa, tree, env: { ...npmEnv(tree), ...(qa?.env ?? {}), ...path }, signal, step,
+    prompt: (seen.length ? `${job.prompt}\n\n## Prints da mudança\n\n${codex ? 'Abra cada um' : 'Abra cada um com a ferramenta Read'} e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached, codex)}` : `${job.prompt}${opened(attached, codex)}`) + qaNote,
   }).finally(async () => {
     rmSync(extras, { recursive: true, force: true })
     await qa?.close().catch(() => {})
@@ -652,8 +663,9 @@ function keep(conn) {
     heard = Date.now()
     beats = false
     hello = async () => {
-      const problem = await claudeProblem(BIN, conn.configDir)
-      if (socket === mine) send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, chrome: !!read().chrome, hermes: !!read().hermes, version: VERSION, updateFailed: failed, problem })
+      // problem segue sendo o do Claude, que o nexos antigo entende; problems diz o de cada um que escreve código.
+      const [problem, codex] = await Promise.all([claudeProblem(BIN, conn.configDir), codexProblem(CODEX)])
+      if (socket === mine) send({ t: 'hello', projects: Object.keys(read().projects), github: !!read().github, chrome: !!read().chrome, hermes: !!read().hermes, version: VERSION, updateFailed: failed, problem, problems: { claude: problem, codex } })
     }
     let timer
     let watch
@@ -706,7 +718,8 @@ function keep(conn) {
       if (job.t === 'beat') beats = true
       else if (job.t === 'update') void update(job.version, () => hello())
       else if (job.t === 'stop') jobs.get(job.id)?.abort.abort()
-      else if (['chat', 'work', 'proof', 'push', 'browse'].includes(job.t)) void take(job)
+      // Todo pedido que perform atende precisa estar nesta lista: o que fica de fora é largado, e quem pediu fica sem resposta.
+      else if (['chat', 'hermes', 'work', 'proof', 'push', 'browse'].includes(job.t)) void take(job)
     }
     mine.onerror = () => {}
     mine.onclose = (e) => lost(e.code)
