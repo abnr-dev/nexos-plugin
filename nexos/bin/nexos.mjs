@@ -23,7 +23,7 @@ const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const CODEX = codexBin()
 const HERMES = process.env.NEXOS_HERMES_BIN || 'hermes'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.17.0'
+const VERSION = '0.18.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -243,6 +243,18 @@ async function githubCopy(job) {
   return { tree, start: await git(tree, 'merge-base', 'HEAD', 'refs/nexos/base') }
 }
 
+// Traz a branch principal de agora para a cópia do card, sem fechar o commit. Devolve os arquivos em que as duas mudaram o mesmo trecho.
+async function joinBase(job, tree) {
+  await git(tree, 'fetch', '-q', '--no-tags', mirrorOf(job.repo), '+refs/nexos/base:refs/nexos/base')
+  const failed = await run('git', ['-C', tree, '-c', 'user.name=nexos', '-c', 'user.email=nexos@localhost', '-c', 'merge.conflictStyle=merge', 'merge', '-q', '--no-ff', '--no-commit', 'refs/nexos/base'], { maxBuffer: 32 * 1024 * 1024, windowsHide: true, env: { ...process.env, GIT_LFS_SKIP_SMUDGE: '1' } }).then(() => null, (err) => err)
+  const files = (await git(tree, 'diff', '--name-only', '-z', '--diff-filter=U')).split('\0').filter(Boolean)
+  if (failed && !files.length) throw failed
+  // Dependência nova na principal: a pasta antiga sai, para as checagens rodarem com as certas.
+  const packs = await git(tree, 'diff', '--name-only', 'HEAD', '--', 'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock')
+  if (packs && await git(tree, 'check-ignore', '-q', 'node_modules/x').then(() => true, () => false)) rmSync(join(tree, 'node_modules'), { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
+  return files
+}
+
 async function sendBranch(job) {
   checkBranch(job)
   checkRepo(job)
@@ -403,17 +415,42 @@ async function work(job, conn, signal, send) {
   checkBranch(job)
   const step = (text) => send({ t: 'step', id: job.id, text: text.slice(0, 600) })
   if (job.repo) step(`Buscando ${job.repo.name} no GitHub`)
-  const { tree, start } = await copyOf(job)
+  const { tree, start: from } = await copyOf(job)
+  let start = from
   step(job.readOnly ? 'Abrindo o código' : `Cópia pronta na branch ${job.branch}`)
   const save = async () => {
     await git(tree, 'add', '-A')
-    if (await git(tree, 'status', '--porcelain')) await git(tree, '-c', 'user.name=nexos', '-c', 'user.email=nexos@localhost', 'commit', '-q', '-m', job.title)
+    // A junção com a principal é guardada mesmo quando não muda arquivo nenhum: sem ela, o GitHub continuaria vendo o conflito.
+    if (await git(tree, 'status', '--porcelain') || await has(tree, 'MERGE_HEAD')) await git(tree, '-c', 'user.name=nexos', '-c', 'user.email=nexos@localhost', 'commit', '-q', '-m', job.title)
   }
   // Uma cena que ficou para trás nunca entra no commit.
   await strike(job, tree)
+  // Uma junção que parou no meio tem marcas de conflito nos arquivos: recomeça do que estava guardado.
+  const undo = async () => {
+    await git(tree, 'reset', '-q', '--hard')
+    await git(tree, 'clean', '-fdq')
+  }
+  if (await has(tree, 'MERGE_HEAD')) await undo()
   // O que sobrou de um trabalho interrompido é guardado antes, para a limpeza do fim não levar junto.
-  if (job.readOnly) await save()
+  if (job.readOnly || job.sync) await save()
   const before = await git(tree, 'rev-parse', 'HEAD')
+  let clash = []
+  if (job.sync) {
+    step('Juntando a branch principal na cópia do card')
+    clash = await joinBase(job, tree)
+    start = await git(tree, 'rev-parse', 'refs/nexos/base')
+    if (clash.length) step(`Conflito: ${clash.join(', ')}`)
+  }
+  const result = async (text) => {
+    const head = await git(tree, 'rev-parse', 'HEAD')
+    const [files, diff] = await Promise.all([git(tree, 'diff', '--stat', start, 'HEAD'), git(tree, 'diff', start, 'HEAD')])
+    return { summary: text.slice(0, 50_000), branch: job.branch, commit: head === start ? null : head, files: files.slice(0, 20_000), diff: diff.slice(0, 400_000) }
+  }
+  // Entrou sem conflito: não há o que pedir à IA. Quem confere é a validação.
+  if (job.sync && !clash.length) {
+    await save()
+    return result('')
+  }
   if (job.prepare) await prepare(tree, signal, step)
   const seen = job.look && existsSync(proofDir(job)) ? readdirSync(proofDir(job)).filter((f) => f.endsWith('.png')).map((f) => join(proofDir(job), f)) : []
   const extras = attachedDir(job)
@@ -437,7 +474,7 @@ async function work(job, conn, signal, send) {
   const { text } = await code(job, conn, {
     // Só a validação, entre as etapas que leem, prepara as dependências: é ela que roda as checagens do projeto.
     mode: !job.readOnly ? 'write' : job.prepare ? 'check' : 'read', folders: [...(seen.length ? [proofDir(job)] : []), ...(attached.length ? [extras] : []), ...(qa ? [qaDir(job)] : [])], qa: !!qa, tree, env: { ...npmEnv(tree), ...(qa?.env ?? {}), ...path }, signal, step,
-    prompt: (seen.length ? `${job.prompt}\n\n## Prints da mudança\n\n${codex ? 'Abra cada um' : 'Abra cada um com a ferramenta Read'} e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached, codex)}` : `${job.prompt}${opened(attached, codex)}`) + qaNote,
+    prompt: (seen.length ? `${job.prompt}\n\n## Prints da mudança\n\n${codex ? 'Abra cada um' : 'Abra cada um com a ferramenta Read'} e confira o visual, no computador e no celular. Quando a tela se mexe, há um segundo print do mesmo lugar, um momento depois:\n\n${seen.join('\n')}${opened(attached, codex)}` : `${job.prompt}${opened(attached, codex)}`) + qaNote + (clash.length ? `\n\n## Arquivos com conflito\n\n${clash.map((f) => `- ${f}`).join('\n')}` : ''),
   }).finally(async () => {
     rmSync(extras, { recursive: true, force: true })
     await qa?.close().catch(() => {})
@@ -446,10 +483,13 @@ async function work(job, conn, signal, send) {
     await git(tree, 'reset', '-q', '--hard', before)
     await git(tree, 'clean', '-fdq')
   })
+  // Arquivo com marca de conflito nunca vira commit.
+  if (clash.some((f) => existsSync(join(tree, f)) && /^(<{7}|>{7})( |\r?$)/m.test(readFileSync(join(tree, f), 'utf8')))) {
+    await undo()
+    throw Object.assign(new Error('sobrou conflito sem resolver'), { code: 'conflict_left' })
+  }
   if (!job.readOnly) await save()
-  const head = await git(tree, 'rev-parse', 'HEAD')
-  const [files, diff] = await Promise.all([git(tree, 'diff', '--stat', start, 'HEAD'), git(tree, 'diff', start, 'HEAD')])
-  return { summary: text.slice(0, 50_000), branch: job.branch, commit: head === start ? null : head, files: files.slice(0, 20_000), diff: diff.slice(0, 400_000) }
+  return result(text)
 }
 
 // O Chrome desta pessoa, com as contas dela abertas. Só depois de ela liberar aqui, e só nos sites do pedido.
