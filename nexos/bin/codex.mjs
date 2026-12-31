@@ -43,6 +43,16 @@ export const codexArgs = (model, mode = 'read', folders = []) => [
   '-',
 ]
 
+// Conversa do chat pelo Codex: só responde. Não há como tirar dele a leitura do disco, então roda sem escrita, sem rede e sem busca, numa
+// pasta vazia, e o pedido diz para responder só com texto. Quem liga o computador pelo Codex aceita isso na hora de conectar.
+export const codexChatArgs = (model) => [
+  'exec', '--json', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'read-only',
+  '-c', 'approval_policy="never"', '-c', 'web_search="disabled"',
+  ...(model ? ['-m', model] : []),
+  '-',
+]
+export const CHAT_NOTE = 'Você está numa conversa de chat. Responda só com texto, a partir do que está escrito abaixo. Não rode comandos e não leia arquivos deste computador: nada daqui faz parte da conversa.'
+
 // O ambiente sem os segredos do nexos e sem as chaves e marcas das outras IAs. CODEX_HOME e a chave da OpenAI ficam: são do próprio Codex.
 export const codexEnv = (env) => Object.fromEntries(Object.entries(env).filter(([k]) => !/^(NEXOS_|GEMINI_|ANTHROPIC_|CLAUDE)/i.test(k)))
 

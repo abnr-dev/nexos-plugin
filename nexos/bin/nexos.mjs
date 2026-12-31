@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Conector do nexos: liga o Claude Code deste computador ao chat do time. Um arquivo só, sem dependências (Node 22+).
+// Conector do nexos: liga o Claude Code deste computador, ou o Codex CLI, ao chat do time. Um arquivo só, sem dependências (Node 22+).
 import { execFile, execFileSync, spawn } from 'node:child_process'
 import { closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { homedir, hostname } from 'node:os'
@@ -7,9 +7,9 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { fetchNew, newer } from './atualiza.mjs'
+import { fetchClone, fetchNew, newer } from './atualiza.mjs'
 import { browseArgs, chatArgs, claudeProblem, runClaude, workArgs } from './claude.mjs'
-import { codexArgs, codexBin, codexProblem, runCodex } from './codex.mjs'
+import { CHAT_NOTE, codexArgs, codexBin, codexChatArgs, codexProblem, runCodex } from './codex.mjs'
 import { HermesError, runHermes } from './hermes.mjs'
 import { refuse, stepsOf } from './guarda.mjs'
 import { NoProof, npmEnv, prepare, prove, qaSession } from './prova.mjs'
@@ -23,7 +23,7 @@ const BIN = process.env.NEXOS_CLAUDE_BIN || 'claude'
 const CODEX = codexBin()
 const HERMES = process.env.NEXOS_HERMES_BIN || 'hermes'
 const GITHUB = process.env.NEXOS_GITHUB_URL || 'https://github.com'
-const VERSION = '0.18.0'
+const VERSION = '0.19.0'
 const run = promisify(execFile)
 
 const read = () => {
@@ -56,20 +56,27 @@ const say = (...a) => console.log(...a)
 const PROBLEMS = {
   claude_missing: 'O Claude Code não foi encontrado neste computador.',
   engine_login: 'O Claude Code não está logado. Abra "claude" no terminal e entre na sua conta.',
+  codex_missing: 'O Codex CLI não foi encontrado neste computador. Instale com: npm install -g @openai/codex',
+  codex_login: 'O Codex CLI não está logado. Rode "codex login" no terminal e entre na sua conta.',
 }
 
 async function connect(url, code, flags) {
   if (!url || !code) throw new Error('Uso: nexos.mjs conectar <endereço do nexos> <código>')
   const base = new URL(url).origin
   const configDir = flags.conta ? resolve(flags.conta) : undefined
-  const problem = await claudeProblem(BIN, configDir)
+  // --codex: este computador entra pelo Codex CLI, sem depender do Claude Code. A conversa e o código saem por ele.
+  const codex = !!flags.codex
+  const problem = codex ? await codexProblem(CODEX) : await claudeProblem(BIN, configDir)
   if (problem) throw new Error(PROBLEMS[problem])
-  const name = flags.nome || `Claude de ${hostname()}`
-  const res = await fetch(`${base}/api/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name, host: hostname() }) })
+  const name = flags.nome || `${codex ? 'Codex' : 'Claude'} de ${hostname()}`
+  const res = await fetch(`${base}/api/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, name, host: hostname(), ...(codex ? { coder: 'codex' } : {}) }) })
   if (!res.ok) throw new Error(res.status === 404 ? 'O código venceu ou já foi usado. Gere outro na tela do nexos.' : res.status === 429 ? 'Muitas tentativas. Espere 10 minutos.' : `O nexos respondeu ${res.status}.`)
   const { token, id } = await res.json()
   const config = read()
-  config.connections.push({ url: base, id, token, name, ...(configDir ? { configDir } : {}) })
+  config.connections.push({ url: base, id, token, name, ...(configDir ? { configDir } : {}), ...(codex ? { coder: 'codex' } : {}) })
+  // Sem o Claude Code para atualizar o plugin, a versão nova vem pelo git, da cópia do repositório de onde este conector está rodando.
+  const root = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+  if (codex && existsSync(join(root, '.git'))) config.clone = { dir: root, file: join('nexos', 'bin', 'nexos.mjs') }
   if (flags.github) config.github = true
   write(config)
   stop()
@@ -152,7 +159,7 @@ function status() {
   const pid = running()
   say(pid ? `Conector ligado (processo ${pid}).` : 'Conector desligado. Ligue com: nexos.mjs iniciar')
   for (const c of config.connections) say(`- ${c.name}: ${c.url}`)
-  if (!config.connections.length) say('Nenhuma conexão. No nexos, abra "Agentes e IAs" e clique em Conectar Claude.')
+  if (!config.connections.length) say('Nenhuma conexão. No nexos, abra "Agentes e IAs" e clique em Conectar Claude ou em Conectar Codex.')
   say(`GitHub: ${config.github ? 'liberado' : 'não liberado (nexos.mjs github ligar)'}`)
   say(`Chrome: ${config.chrome ? 'liberado' : 'não liberado (nexos.mjs chrome ligar)'}`)
   say(`Hermes: ${config.hermes === 'all' ? 'liberado, sem confirmação' : config.hermes ? 'liberado' : 'não liberado (nexos.mjs hermes ligar)'}`)
@@ -185,7 +192,7 @@ function inLine(key, fn) {
 // cair no Claude seria fazer o card com quem o projeto não escolheu.
 function code(job, conn, { mode, folders = [], qa = false, tree, step, ...opts }) {
   const onTool = (name, input) => step(`${name}: ${String(input.description ?? input.file_path ?? input.command ?? input.pattern ?? '').replace(tree, '.')}`)
-  if (job.coder === 'codex') return runCodex({ bin: CODEX, args: codexArgs(job.model, mode, folders), cwd: tree, onTool, ...opts })
+  if (job.coder === 'codex' || (!job.coder && conn.coder === 'codex')) return runCodex({ bin: CODEX, args: codexArgs(job.model, mode, folders), cwd: tree, onTool, ...opts })
   if (job.coder && job.coder !== 'claude') return Promise.reject(Object.assign(new Error(`este conector não conhece ${String(job.coder).slice(0, 20)}`), { code: 'plugin_old' }))
   return runClaude({ bin: BIN, args: workArgs(job.model, mode !== 'write', folders, job.checks ?? [], qa, job.all === true), cwd: tree, configDir: conn.configDir, onTool, ...opts })
 }
@@ -568,8 +575,8 @@ async function update(version, tell) {
   updating = true
   tried = Date.now()
   try {
-    const { plugin, connections } = read()
-    const file = await fetchNew(BIN, VERSION, plugin?.configDir).catch((err) => {
+    const { plugin, connections, clone } = read()
+    const file = clone ? await fetchClone(clone, VERSION) : await fetchNew(BIN, VERSION, plugin?.configDir).catch((err) => {
       const other = connections.find((c) => c.configDir)?.configDir
       if (!other || plugin?.configDir) throw err
       return fetchNew(BIN, VERSION, other)
@@ -678,6 +685,14 @@ function keep(conn) {
         mkdirSync(cwd, { recursive: true })
         await runHermes({ bin: HERMES, system: job.system, prompt: job.prompt, files: job.files ?? [], cwd, all: mode === 'all', signal: abort.signal, onText: (t) => { buffer += t; flush ??= setTimeout(push, 30) } })
       }
+      else if (job.coder === 'codex') {
+        // Só a resposta final entra na conversa: o que o Codex diz no caminho é rascunho.
+        const cwd = join(HOME, 'conversa')
+        mkdirSync(cwd, { recursive: true })
+        const { text } = await runCodex({ bin: CODEX, args: codexChatArgs(job.model), cwd, prompt: `${CHAT_NOTE}\n\n${job.system}\n\n---\n\n${job.prompt}`, signal: abort.signal })
+        buffer = text
+      }
+      else if (job.coder && job.coder !== 'claude') throw Object.assign(new Error(`este conector não conhece ${String(job.coder).slice(0, 20)}`), { code: 'plugin_old' })
       else {
         await runClaude({
           bin: BIN, args: chatArgs(job.system, job.model), prompt: job.prompt, files: job.files ?? [], configDir: conn.configDir, signal: abort.signal,

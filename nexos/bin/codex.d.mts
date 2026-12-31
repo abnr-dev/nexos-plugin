@@ -1,6 +1,8 @@
 export class CodexError extends Error { code: string; constructor(code: string, detail?: string) }
 export function codexBin(env?: Record<string, string | undefined>, platform?: string): string
 export function codexArgs(model?: string | null, mode?: 'read' | 'check' | 'write', folders?: string[]): string[]
+export function codexChatArgs(model?: string | null): string[]
+export const CHAT_NOTE: string
 export function codexEnv(env: Record<string, string | undefined>): Record<string, string | undefined>
 export function codexProblem(bin: string): Promise<string | null>
 export function runCodex(opts: {
